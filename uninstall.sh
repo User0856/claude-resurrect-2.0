@@ -10,10 +10,11 @@ TARGET="$PREFIX/bin/claude-resurrect"
 LABEL="io.github.claude-resurrect.autosave"
 STATE="${CLAUDE_RESURRECT_STATE_DIR:-$HOME/.local/state/claude-resurrect}"
 
+[ -x "$TARGET" ] && "$TARGET" uninstall-hook >/dev/null 2>&1 || true
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
 rm -f "$TARGET"
-echo "Removed the autosave agent and $TARGET."
+echo "Removed the autosave agent, the shell reminder (if any) and $TARGET."
 
 if [ "${1:-}" = "--purge" ]; then
   rm -rf "$STATE"

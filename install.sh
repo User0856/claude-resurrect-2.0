@@ -8,6 +8,7 @@
 # Options (environment variables):
 #   PREFIX=~/.local                      install to $PREFIX/bin
 #   CLAUDE_RESURRECT_INTERVAL=30         seconds between autosaves
+#   CLAUDE_RESURRECT_HOOK=1              also add the after-reboot reminder to your shell
 set -euo pipefail
 
 REPO="${CLAUDE_RESURRECT_REPO:-User0856/claude-resurrect-2.0}"
@@ -55,6 +56,12 @@ case ":$PATH:" in
      say "  export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
 
+if [ "${CLAUDE_RESURRECT_HOOK:-0}" = "1" ]; then
+  say ""
+  "$TARGET" install-hook
+fi
+
 say ""
 say "Done. After a reboot, open your terminal and run:  claude-resurrect"
 say "Preview first with:                           claude-resurrect --dry-run"
+[ "${CLAUDE_RESURRECT_HOOK:-0}" = "1" ] || say "Optional: have new tabs offer it after a reboot:  claude-resurrect install-hook"

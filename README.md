@@ -19,7 +19,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml"><img alt="Tests" src="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml/badge.svg"></a>
-  <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-6d28d9">
+  <img alt="Version 2.2.0" src="https://img.shields.io/badge/version-2.2.0-6d28d9">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-zero-6d28d9">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6d28d9"></a>
 </p>
@@ -96,6 +96,23 @@ Every session comes back. To preview first, without changing anything:
 claude-resurrect --dry-run
 ```
 
+### Get asked automatically
+
+```sh
+claude-resurrect install-hook
+```
+
+After that, the first terminal tab you open after a reboot shows something like this, and Enter brings everything back:
+
+```text
+claude-resurrect: 4 Claude Code session(s) from before the reboot are not running.
+  iTerm2 window 1, tab 1: api refactor  (~/code/shop-api)
+  ...
+Restore them now? [Y/n]
+```
+
+It asks once per reboot, in one tab only. Other tabs open as fast as before: the check is a line of plain shell. `claude-resurrect uninstall-hook` removes it. Works with zsh, bash and fish.
+
 ### All commands
 
 | Command | What it does |
@@ -112,6 +129,8 @@ claude-resurrect --dry-run
 | `claude-resurrect status` | Check the agent, each terminal and the newest snapshot |
 | `claude-resurrect install-agent --interval 60` | Change how often it saves |
 | `claude-resurrect uninstall-agent` | Stop autosaving (snapshots are kept) |
+| `claude-resurrect install-hook` | After a reboot, the first new tab offers to restore ([details](#get-asked-automatically)) |
+| `claude-resurrect uninstall-hook` | Remove that reminder |
 | `claude-resurrect help` | Help |
 
 ## Supported terminals

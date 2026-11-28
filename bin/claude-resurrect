@@ -13,8 +13,9 @@
 ObjC.import('Foundation');
 ObjC.import('AppKit');
 ObjC.import('stdlib');
+ObjC.import('unistd');
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const ITERM_BUNDLE_ID = 'com.googlecode.iterm2';
 const TERMINAL_BUNDLE_ID = 'com.apple.Terminal';
 // Where a session ran. 'other' is any terminal without a scripting interface
@@ -1287,6 +1288,128 @@ function executePlan(plan) {
   return { failures, notes: [...state.notes] };
 }
 
+// ---- reminder after a reboot -----------------------------------------------
+
+const HOOK_BEGIN = '# >>> claude-resurrect >>>';
+const HOOK_END = '# <<< claude-resurrect <<<';
+
+// The snippet added to shell startup files. The boot-time check is plain
+// shell, so only the first shell after a reboot starts claude-resurrect.
+function hookSnippet(exe, shell) {
+  if (shell === 'fish') {
+    return [HOOK_BEGIN,
+      '# After a reboot, offer once to bring back the Claude Code sessions that were open.',
+      'if status is-interactive; and test -x ' + shellQuote(exe),
+      '    set -l __cr_state (set -q CLAUDE_RESURRECT_STATE_DIR; and echo $CLAUDE_RESURRECT_STATE_DIR; or echo $HOME/.local/state/claude-resurrect)',
+      "    if test (cat $__cr_state/reminded-boot 2>/dev/null) != (sysctl -n kern.boottime 2>/dev/null | sed -E 's/.*sec = ([0-9]+).*/\\1/')",
+      '        ' + shellQuote(exe) + ' remind --ask',
+      '    end',
+      'end',
+      HOOK_END].join('\n') + '\n';
+  }
+  return [HOOK_BEGIN,
+    '# After a reboot, offer once to bring back the Claude Code sessions that were open.',
+    'if [ -t 0 ] && [ -x ' + shellQuote(exe) + ' ] &&',
+    '   [ "$(cat "${CLAUDE_RESURRECT_STATE_DIR:-$HOME/.local/state/claude-resurrect}/reminded-boot" 2>/dev/null)" != ' +
+      `"$(sysctl -n kern.boottime 2>/dev/null | sed -E 's/.*sec = ([0-9]+).*/\\1/')" ]; then`,
+    '  ' + shellQuote(exe) + ' remind --ask',
+    'fi',
+    HOOK_END].join('\n') + '\n';
+}
+
+// Removes a previously added snippet; returns the text unchanged if none.
+function withoutHook(text) {
+  return String(text).replace(new RegExp('\\n?' + HOOK_BEGIN.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') +
+    '[\\s\\S]*?' + HOOK_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\n?', 'g'), '\n').replace(/\n{3,}$/, '\n\n');
+}
+
+// Sessions of the pre-reboot snapshot that are not running again yet.
+function sessionsToRemind(history, live) {
+  if (!history.length) return [];
+  const pick = selectSnapshot(history, { bootMs: live.boot, liveSessionIds: live.sessionIds });
+  if (!pick || pick.reason !== 'last snapshot before this boot') return [];
+  return history[pick.index].entries.filter(e => !live.sessionIds.has(e.sessionId));
+}
+
+function bootSec() { const b = bootMs(); return b ? String(Math.floor(b / 1000)) : 'unknown'; }
+
+// True for exactly one caller per path: restored tabs all start their shells
+// at once, and only one of them should ask.
+function claimOnce(path) {
+  mkdirp(path.replace(/\/[^\/]+$/, ''));
+  return !!fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(path, false, $(), null);
+}
+
+// One line from stdin, or null at end of input (Ctrl-D, closed pipe).
+function readLine() {
+  const data = $.NSFileHandle.fileHandleWithStandardInput.availableData;
+  if (Number(data.length) === 0) return null;
+  const s = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+  return s.isNil() ? null : s.js;
+}
+
+function cmdRemind(opts) {
+  const boot = bootSec();
+  if (!opts.force) {
+    if (!claimOnce(stateDir() + '/reminded-' + boot)) return 0;
+    writeText(stateDir() + '/reminded-boot', boot);
+    for (const n of listDir(stateDir())) {
+      if (/^reminded-\d+$/.test(n) && n !== 'reminded-' + boot) removeFile(stateDir() + '/' + n);
+    }
+  }
+  const live = liveState();
+  const missing = sessionsToRemind(loadHistory().map(h => h.snap), live).filter(e => dirExists(e.cwd));
+  if (!missing.length) return 0;
+  out(`claude-resurrect: ${missing.length} Claude Code session(s) from before the reboot are not running.`);
+  if (!opts.ask || !$.isatty(0)) { out('Bring them back with: claude-resurrect'); return 0; }
+  for (const e of missing.slice(0, 8)) out(`  ${describeEntry(e)}`);
+  if (missing.length > 8) out(`  ... and ${missing.length - 8} more`);
+  $.NSFileHandle.fileHandleWithStandardOutput.writeData($('Restore them now? [Y/n] ').dataUsingEncoding($.NSUTF8StringEncoding));
+  const line = readLine();
+  const answer = line == null ? 'n' : line.trim().toLowerCase();
+  if (line == null) out('');
+  if (answer && !/^y(es)?$/.test(answer)) { out('Skipped. Run claude-resurrect any time.'); return 0; }
+  return cmdRestore({});
+}
+
+function hookFiles() {
+  const files = [{ path: home() + '/.zshrc', shell: 'zsh' }];
+  const shell = (env('SHELL') || '').split('/').pop();
+  if (shell === 'bash' || fileExists(home() + '/.bash_profile')) files.push({ path: home() + '/.bash_profile', shell: 'bash' });
+  if (shell === 'fish' || dirExists(home() + '/.config/fish')) {
+    files.push({ path: home() + '/.config/fish/conf.d/claude-resurrect.fish', shell: 'fish', own: true });
+  }
+  return files;
+}
+
+function cmdInstallHook() {
+  const exe = selfPath();
+  if (!exe) { err('Cannot find claude-resurrect on PATH. Set CLAUDE_RESURRECT_SELF to its full path.'); return 1; }
+  for (const f of hookFiles()) {
+    if (f.own) { writeText(f.path, hookSnippet(exe, f.shell)); out(`Added ${shortPath(f.path)}`); continue; }
+    const text = readText(f.path) || '';
+    const base = withoutHook(text).replace(/\n*$/, '\n');
+    writeText(f.path, (base.trim() ? base + '\n' : '') + hookSnippet(exe, f.shell));
+    out(`${text.includes(HOOK_BEGIN) ? 'Updated' : 'Added to'} ${shortPath(f.path)}`);
+  }
+  out('After a reboot, the first terminal tab you open offers to restore your Claude Code sessions.');
+  return 0;
+}
+
+function cmdUninstallHook() {
+  let removed = 0;
+  for (const f of hookFiles()) {
+    if (f.own) { if (fileExists(f.path)) { removeFile(f.path); removed++; out(`Removed ${shortPath(f.path)}`); } continue; }
+    const text = readText(f.path);
+    if (text == null || !text.includes(HOOK_BEGIN)) continue;
+    writeText(f.path, withoutHook(text));
+    removed++;
+    out(`Removed the reminder from ${shortPath(f.path)}`);
+  }
+  if (!removed) out('No reminder was installed.');
+  return 0;
+}
+
 function cmdList(opts) {
   const live = liveState();
   const c = chooseSnapshot(opts, live);
@@ -1432,6 +1555,9 @@ Usage:
   claude-resurrect status          Check the autosave agent, terminal access and snapshots
   claude-resurrect install-agent [--interval SECONDS]   Start autosaving (default ${DEFAULT_INTERVAL}s)
   claude-resurrect uninstall-agent Stop autosaving (snapshots are kept)
+  claude-resurrect install-hook    After a reboot, the first new tab offers to restore (zsh, bash, fish)
+  claude-resurrect uninstall-hook  Remove that again
+  claude-resurrect remind [--ask]  Say whether pre-reboot sessions are waiting (what the hook runs)
   claude-resurrect version
 
 Terminals: iTerm2, Terminal.app and tmux sessions come back where they were.
@@ -1456,6 +1582,9 @@ const COMMANDS = {
   status: { run: cmdStatus, spec: {} },
   'install-agent': { run: cmdInstallAgent, spec: { values: { '--interval': 'interval' } } },
   'uninstall-agent': { run: cmdUninstallAgent, spec: {} },
+  'install-hook': { run: cmdInstallHook, spec: {} },
+  'uninstall-hook': { run: cmdUninstallHook, spec: {} },
+  remind: { run: cmdRemind, spec: { flags: { '--ask': 'ask', '--force': 'force' } } },
   version: { run: () => { out(VERSION); return 0; }, spec: {} },
   help: { run: () => { out(HELP); return 0; }, spec: {} },
 };

@@ -10,7 +10,7 @@ function loadLib(path) {
     'isSameProcess', 'buildSnapshot', 'snapshotSignature', 'decideSave', 'selectSnapshot', 'historyToPrune',
     'buildCommand', 'planRestore', 'parsePsLines', 'parseEnvLines', 'idleTtysFromPs', 'bootTimeFromSysctl',
     'historyFileName', 'parseArgs', 'termOf', 'normalizeTarget', 'appLabelFromEnv', 'restoreTarget', 'pickFallback',
-    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd'];
+    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind'];
   // eslint-disable-next-line no-eval
   return eval(src + '\n;({' + names.join(',') + '})');
 }
@@ -442,6 +442,26 @@ function run(argv) {
   test('shellPidsByTty keeps the newest shell', () => eq(L.shellPidsByTty(
     'ttys040 100 login\nttys040 101 -zsh\nttys040 150 bash\nttys041 200 /usr/local/bin/claude\n?? 1 launchd\n'), { '/dev/ttys040': 150 }));
   test('parseLsofCwd', () => eq(L.parseLsofCwd('p101\nfcwd\nn/w/my dir\np150\nfcwd\nn/w/b\n'), { 101: '/w/my dir', 150: '/w/b' }));
+
+  // ---- reminder hook ----
+  test('hookSnippet is delimited and calls remind --ask', () => {
+    const h = L.hookSnippet('/u/bin/claude-resurrect', 'zsh');
+    ok(h.startsWith('# >>> claude-resurrect >>>') && h.trim().endsWith('# <<< claude-resurrect <<<'), h);
+    ok(h.includes("/u/bin/claude-resurrect remind --ask") && h.includes('reminded-boot') && h.includes('[ -t 0 ]'), h);
+  });
+  test('withoutHook removes exactly the snippet', () => {
+    const rc = 'export A=1\n\n' + L.hookSnippet('/x', 'zsh') + 'alias b=c\n';
+    eq(L.withoutHook(rc), 'export A=1\n\nalias b=c\n');
+    eq(L.withoutHook('plain\n'), 'plain\n');
+  });
+  test('sessionsToRemind: pre-boot sessions not running', () => {
+    const hb = [H('2026-11-27T10:00:00Z', null, ['A', 'B', 'C'])];
+    eq(L.sessionsToRemind(hb, { boot, sessionIds: new Set(['B']) }).map(e => e.sessionId), ['A', 'C']);
+  });
+  test('sessionsToRemind: nothing when no reboot happened since the snapshot', () => {
+    const hb = [H('2026-11-28T09:00:00Z', null, ['A'])];
+    eq(L.sessionsToRemind(hb, { boot, sessionIds: new Set() }), []);
+  });
 
   // ---- parseArgs ----
   const spec = { flags: { '--dry-run': 'dryRun', '-n': 'dryRun', '--latest': 'latest' }, values: { '--snapshot': 'snapshot', '-s': 'snapshot' } };
