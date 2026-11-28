@@ -838,9 +838,10 @@ function cmdStatus() {
   const lay = readItermLayout();
   lines.push(`iTerm2 access:   ${lay.error ? 'no: ' + lay.error : 'ok'}`);
   const live = liveState();
-  const interactive = liveSessionFiles(live.files, live.procs, live.now, live.boot)
-    .filter(f => f.data.kind === undefined || f.data.kind === 'interactive').length;
-  lines.push(`Running now:     ${interactive} interactive Claude Code session(s)`);
+  const inTerminals = liveSessionFiles(live.files, live.procs, live.now, live.boot)
+    .filter(f => f.data.kind === undefined || f.data.kind === 'interactive')
+    .filter(f => live.procs[f.pid].tty && live.procs[f.pid].tty !== '??').length;
+  lines.push(`Running now:     ${inTerminals} Claude Code session(s) in terminals`);
   const history = loadHistory();
   if (history.length) {
     const n = history[history.length - 1].snap;
