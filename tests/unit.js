@@ -10,7 +10,7 @@ function loadLib(path) {
     'isSameProcess', 'buildSnapshot', 'snapshotSignature', 'decideSave', 'selectSnapshot', 'historyToPrune',
     'buildCommand', 'planRestore', 'parsePsLines', 'parseEnvLines', 'idleTtysFromPs', 'bootTimeFromSysctl',
     'historyFileName', 'parseArgs', 'termOf', 'normalizeTarget', 'appLabelFromEnv', 'restoreTarget', 'pickFallback',
-    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript', 'parseScreenLs', 'shellWrap', 'versionAtLeast', 'panesOf', 'parseWeztermList'];
+    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript', 'parseScreenLs', 'shellWrap', 'versionAtLeast', 'panesOf', 'parseWeztermList', 'kittySession'];
   // eslint-disable-next-line no-eval
   return eval(src + '\n;({' + names.join(',') + '})');
 }
@@ -363,7 +363,7 @@ function run(argv) {
   test('appLabelFromEnv', () => eq([
     L.appLabelFromEnv({ TERM_PROGRAM: 'ghostty' }), L.appLabelFromEnv({ KITTY_WINDOW_ID: '1' }),
     L.appLabelFromEnv({ __CFBundleIdentifier: 'com.mitchellh.ghostty' }), L.appLabelFromEnv({ TERM_PROGRAM: 'Odd' }),
-    L.appLabelFromEnv({})], ['Ghostty', 'kitty', 'Ghostty', 'Odd', null]));
+    L.appLabelFromEnv({}), L.appLabelFromEnv({ TERM_PROGRAM: 'iTerm.app', KITTY_WINDOW_ID: '3' })], ['Ghostty', 'kitty', 'Ghostty', 'Odd', null, 'kitty']));
   test('normalizeTarget', () => eq(['iTerm2', 'Terminal.app', 'tmux', 'kitty', 'warp', null].map(L.normalizeTarget), ['iterm', 'terminal', 'tmux', 'kitty', null, null]));
   test('pickFallback: override, then caller terminal, then iTerm2 if installed', () => eq([
     L.pickFallback({ override: 'terminal', callerTermProgram: 'iTerm.app', itermInstalled: true }),
@@ -513,6 +513,22 @@ function run(argv) {
     const p = L.planRestore(sn, { sessionIds: new Set(), idleTtys: new Set(['/dev/ttys099']),
       layouts: { wezterm: L.parseWeztermList(JSON.stringify([{ window_id: 7, tab_id: 1, pane_id: 4, tty_name: '/dev/ttys099', cwd: 'file:///w/z' }])) } }, base);
     eq(p.actions.map(a => [a.entry.sessionId, a.kind, a.paneId || null]), [['S-Z', 'reuse', 4], ['S-Y', 'new-window', null]]);
+  });
+
+  // ---- kitty ----
+  test('kittySession: one OS window per group, a tab per session', () => eq(L.kittySession([
+    [{ title: 'api', cwd: '/w/my dir', command: 'cd -- /w && claude --resume A' }],
+    [{ title: 'web\nx', cwd: '/w/b', command: 'claude' }],
+  ], '/bin/zsh'), [
+    '# Written by claude-resurrect',
+    'new_tab api', "launch --cwd '/w/my dir' /bin/zsh -i -l -c 'cd -- /w && claude --resume A; exec /bin/zsh -i -l'",
+    'new_os_window',
+    'new_tab web x', "launch --cwd /w/b /bin/zsh -i -l -c 'claude; exec /bin/zsh -i -l'",
+  ].join('\n') + '\n'));
+  test('kitty: sessions from kitty go to kitty when installed, grouped in one window', () => {
+    const k = { entries: ['K1', 'K2'].map((id, i) => ({ terminal: 'other', app: 'kitty', window: 0, tab: i, pane: 0, sessionId: id, cwd: '/w', args: [] })) };
+    const p = L.planRestore(k, { sessionIds: new Set(), idleTtys: new Set(), layouts: {} }, Object.assign({ nativeApps: new Set(['kitty']) }, base));
+    eq(p.actions.map(a => [a.target, a.kind]), [['kitty', 'new-window'], ['kitty', 'group-tab']]);
   });
 
   // ---- GNU screen ----

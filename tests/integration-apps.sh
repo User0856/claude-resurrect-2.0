@@ -152,6 +152,41 @@ if [ -x "$WZ" ]; then
   eval "$kill_new_wezterm"
 fi
 
+# ---------------------------------------------------------------------------
+if [ -d /Applications/kitty.app ]; then
+  echo "kitty"
+  KITTY_WAS_RUNNING=0; pgrep -x kitty >/dev/null && KITTY_WAS_RUNNING=1
+  K1="$(mkdir_p "$T/kitty/one dir")"; K2="$(mkdir_p "$T/kitty/two")"
+  KNEW="$T/kitty-pids-before"; pgrep -x kitty | sort > "$KNEW" || true
+  quit_new_kitty='for p in $(pgrep -x kitty); do grep -qx "$p" "$KNEW" || kill "$p"; done'
+  CLEANUP+=("$quit_new_kitty")
+  in_kitty() { local p; p="$(live_fakes | sed -n 1p)"; [ -n "$p" ] && ps -ww -E -p "$p" -o command= | grep -q KITTY_WINDOW_ID=; }
+
+  echo "1. kitty with two tabs (from a session file)"
+  # (double quotes outside: the commands contain single quotes)
+  printf 'new_tab k1\nlaunch --cwd %s /bin/sh -c "%s"\nnew_tab k2\nlaunch --cwd %s /bin/sh -c "%s"\n' \
+    "$(q "$K1")" "$(start "$K1" kt-1); exec /bin/sh" "$(q "$K2")" "$(start "$K2" kt-2); exec /bin/sh" > "$T/k.conf"
+  open -n -a /Applications/kitty.app --args --session "$T/k.conf"
+  check "two fake sessions started" 'wait_for 25 "[ \"\$(count_live)\" = 2 ]"'
+
+  echo "2. save"
+  OUT="$("$BIN" save)"; echo "$OUT" | sed 's/^/     | /'
+  check "saved as kitty sessions" '[ "$(grep -c "kitty: fake-kt-" <<<"$OUT")" = 2 ]'
+
+  echo "3. quit kitty, restore"
+  kill_fakes
+  eval "$quit_new_kitty"
+  wait_for 10 '[ -z "$(pgrep -x kitty | grep -vxF -f "$KNEW")" ]' || true
+  OUT="$(SHELL=/bin/sh "$BIN" --latest)"; echo "$OUT" | sed 's/^/     | /'
+  check "a new kitty window, then a tab" 'grep -q "fake-kt-1.*new window in kitty" <<<"$OUT" && grep -q "fake-kt-2.*new tab in kitty" <<<"$OUT"'
+  check "both came back" 'wait_for 25 "[ \"\$(count_live)\" = 2 ]"'
+  check "they run inside kitty" 'in_kitty'
+  check "resumed in their folders (path with a space)" \
+    'grep -qF "|$K1|--resume kt-1" "$CLAUDE_CONFIG_DIR/invocations.log" && grep -qF "|$K2|--resume kt-2" "$CLAUDE_CONFIG_DIR/invocations.log"'
+  reset_state
+  eval "$quit_new_kitty"
+fi
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

@@ -7,7 +7,7 @@
 <p align="center">
   <b>Reboot your Mac without losing a single Claude Code session.</b><br>
   One command brings every session back to its tab, in the right folder, with its whole conversation.<br>
-  iTerm2, Terminal.app, Ghostty, WezTerm, tmux and screen, plus a fallback for any other terminal.
+  iTerm2, Terminal.app, Ghostty, WezTerm, kitty, tmux and screen, plus a fallback for any other terminal.
 </p>
 
 <p align="center">
@@ -124,7 +124,7 @@ It asks once per reboot, in one tab only. Other tabs open as fast as before: the
 | `claude-resurrect --latest` | Restore the newest snapshot, whatever the default rule would pick |
 | `claude-resurrect --match api` | Restore only sessions whose name, folder or tmux session contains "api" |
 | `claude-resurrect --exclude scratch` | Restore everything except sessions whose name, folder or tmux session contains "scratch" |
-| `claude-resurrect --into tmux` | Open every session in one app (`iterm`, `terminal`, `ghostty`, `wezterm`, `tmux` or `screen`), whatever it ran in |
+| `claude-resurrect --into tmux` | Open every session in one app (`iterm`, `terminal`, `ghostty`, `wezterm`, `kitty`, `tmux` or `screen`), whatever it ran in |
 | `claude-resurrect --no-reuse` | Always open new tabs instead of reusing restored ones |
 | `claude-resurrect save` | Save the current layout right now |
 | `claude-resurrect status` | Check the agent, each terminal and the newest snapshot |
@@ -152,9 +152,10 @@ claude-resurrect completion fish > ~/.config/fish/completions/claude-resurrect.f
 | <img alt="Terminal.app" src="https://img.shields.io/badge/-Terminal.app-a855f7?style=flat-square&logo=apple&logoColor=white"> | macOS Terminal | **Supported**: same tab |
 | <img alt="Ghostty" src="https://img.shields.io/badge/-Ghostty-a855f7?style=flat-square&logo=ghostty&logoColor=white"> | Ghostty 1.3 or newer | **Supported**: same tab, same split pane |
 | <img alt="WezTerm" src="https://img.shields.io/badge/-WezTerm-a855f7?style=flat-square&logo=wezterm&logoColor=white"> | WezTerm | **Supported**: same tab, same split pane |
+| <img alt="kitty" src="https://img.shields.io/badge/-kitty-a855f7?style=flat-square"> | kitty | **Supported**: reopened in a new kitty window, one tab per session |
 | <img alt="tmux" src="https://img.shields.io/badge/-tmux-a855f7?style=flat-square&logo=tmux&logoColor=white"> | tmux, inside any terminal | **Supported**: same pane, or the tmux session rebuilt |
 | <img alt="screen" src="https://img.shields.io/badge/-GNU%20screen-a855f7?style=flat-square&logo=gnu&logoColor=white"> | GNU screen, inside any terminal | **Supported**: the screen session rebuilt with its windows |
-| <img alt="Others" src="https://img.shields.io/badge/-Warp%20·%20VS%20Code%20·%20more-6d28d9?style=flat-square"> | Warp, VS Code, Cursor, Alacritty, older Ghostty, ... | **Saved**, reopened in iTerm2 or Terminal.app |
+| <img alt="Others" src="https://img.shields.io/badge/-Warp%20·%20VS%20Code%20·%20more-6d28d9?style=flat-square"> | Warp, VS Code, Cursor, Alacritty, Hyper, older Ghostty, ... | **Saved**, reopened in iTerm2 or Terminal.app |
 | <img alt="Linux" src="https://img.shields.io/badge/-Linux-3b3450?style=flat-square&logo=linux&logoColor=white"> | Linux terminals | Exploring |
 
 ### How each one comes back
@@ -163,6 +164,7 @@ claude-resurrect completion fish > ~/.config/fish/completions/claude-resurrect.f
 - **Terminal.app** reopens its windows after a restart, each tab in its last folder. Each session goes back into the idle tab in its folder. Missing ones open in new windows. To get new *tabs* instead, allow your terminal app under System Settings > Privacy & Security > Accessibility, because Terminal only opens tabs through its Cmd-T shortcut.
 - **Ghostty** (1.3 or newer, which can be scripted) works like Terminal.app: each session goes back into the idle tab or split pane in its folder, and missing ones open in new windows and tabs. Run from inside Ghostty, `claude-resurrect` also opens sessions from other terminals there.
 - **WezTerm** works the same way through `wezterm cli`: sessions go back into the idle tab or pane in their folder, otherwise into new WezTerm windows and tabs. WezTerm does not reopen tabs after a restart by itself, so usually you get new ones.
+- **kitty** can only be scripted from outside when remote control is set up, so claude-resurrect doesn't rely on it: kitty sessions reopen together in a new kitty window, one tab each, from a kitty session file. No kitty configuration needed.
 - **tmux** remembers the tmux session, window and pane. If the tmux server is still running (or [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect) brought it back), sessions go into their own panes. After a reboot the tmux sessions are rebuilt in the background with the same windows and splits, and `claude-resurrect` prints the `tmux attach` command. Named servers (`tmux -L work`) work too.
 - **GNU screen** sessions are recognized by screen's own variables. After a reboot the screen session is rebuilt in the background, one window per Claude session, and `claude-resurrect` prints the `screen -r` command. A screen session that is still running gets new windows.
 - **Any other terminal** can't be scripted from outside, so its sessions are reopened in new tabs of iTerm2 or Terminal.app: the one you run `claude-resurrect` from, otherwise iTerm2 if it's installed. Pick one for good with `export CLAUDE_RESURRECT_TERMINAL=terminal` (or `iterm`).
@@ -279,7 +281,7 @@ curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/
 
 ```sh
 tests/run.sh                  # unit tests and shell syntax
-tests/run.sh --integration    # also: iTerm2, Terminal.app, Ghostty, WezTerm, tmux and screen end-to-end with a stand-in Claude (opens windows)
+tests/run.sh --integration    # also: iTerm2, Terminal.app, Ghostty, WezTerm, kitty, tmux and screen end-to-end with a stand-in Claude (opens windows)
 tests/e2e-real-claude.sh      # separately: 5 real Claude Code sessions (uses a little Haiku usage)
 python3 assets/src/make_art.py  # regenerate the artwork
 ```

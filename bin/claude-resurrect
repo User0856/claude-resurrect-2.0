@@ -1,6 +1,6 @@
 #!/usr/bin/osascript -l JavaScript
 // Claude Resurrect: bring Claude Code sessions back into their terminal tabs
-// after a reboot. Supports iTerm2, Terminal.app, Ghostty, WezTerm, tmux and GNU screen on macOS; sessions
+// after a reboot. Supports iTerm2, Terminal.app, Ghostty, WezTerm, kitty, tmux and GNU screen on macOS; sessions
 // from any other terminal are reopened in iTerm2 or Terminal.app.
 //
 // A background job records which tab or pane runs which Claude Code session.
@@ -32,6 +32,7 @@ const RESTORE_TARGETS = ['iterm', 'terminal', 'tmux', 'screen', 'wezterm', 'kitt
 const APP_TARGETS = { WezTerm: 'wezterm', kitty: 'kitty', Ghostty: 'ghostty' };
 const GHOSTTY_BUNDLE_ID = 'com.mitchellh.ghostty';
 const WEZTERM_BUNDLE_ID = 'com.github.wez.wezterm';
+const KITTY_BUNDLE_ID = 'net.kovidgoyal.kitty';
 const TARGET_ALIASES = { iterm: 'iterm', iterm2: 'iterm', 'iterm.app': 'iterm', terminal: 'terminal',
   'terminal.app': 'terminal', apple_terminal: 'terminal', tmux: 'tmux', screen: 'screen', wezterm: 'wezterm',
   kitty: 'kitty', ghostty: 'ghostty' };
@@ -150,10 +151,12 @@ function normalizeTarget(name) {
 function appLabelFromEnv(vars) {
   const v = vars || {};
   const bundle = v.__CFBundleIdentifier || '';
-  if (bundle && BUNDLE_NAMES[bundle] && v.TERM_PROGRAM === 'vscode') return BUNDLE_NAMES[bundle]; // Cursor, Windsurf
-  if (v.TERM_PROGRAM && TERM_PROGRAM_NAMES[v.TERM_PROGRAM]) return TERM_PROGRAM_NAMES[v.TERM_PROGRAM];
+  // Per-window variables are set by the terminal itself; TERM_PROGRAM can be
+  // inherited from the terminal the app was started from.
   if (v.KITTY_WINDOW_ID) return 'kitty';
   if (v.ALACRITTY_WINDOW_ID) return 'Alacritty';
+  if (bundle && BUNDLE_NAMES[bundle] && v.TERM_PROGRAM === 'vscode') return BUNDLE_NAMES[bundle]; // Cursor, Windsurf
+  if (v.TERM_PROGRAM && TERM_PROGRAM_NAMES[v.TERM_PROGRAM]) return TERM_PROGRAM_NAMES[v.TERM_PROGRAM];
   if (bundle && BUNDLE_NAMES[bundle]) return BUNDLE_NAMES[bundle];
   return v.TERM_PROGRAM || null;
 }
@@ -697,6 +700,22 @@ function parseWeztermList(text) {
   return { windows };
 }
 
+// A kitty session file: one OS window per group, one tab per session, each
+// running the restore command in a login shell that stays open afterwards.
+//   groups: [[{title, cwd, command}]]
+function kittySession(groups, shell) {
+  const lines = ['# Written by claude-resurrect'];
+  groups.forEach((tabs, gi) => {
+    if (gi > 0) lines.push('new_os_window');
+    for (const t of tabs) {
+      lines.push('new_tab ' + String(t.title || 'claude').replace(/[\r\n]/g, ' '));
+      // `cd` lines take the path literally; `launch` arguments are shell-quoted.
+      lines.push('launch --cwd ' + shellQuote(t.cwd) + ' ' + shellWrap(t.command, shell).map(shellQuote).join(' '));
+    }
+  });
+  return lines.join('\n') + '\n';
+}
+
 // Parses `screen -ls`: the session names ("<pid>.<name>" lines).
 function parseScreenLs(text) {
   const names = [];
@@ -981,6 +1000,16 @@ function readWeztermLayout() {
   return layout ? { layout } : { error: 'wezterm cli did not answer' };
 }
 
+let kittyBinCache;
+function kittyBin() {
+  if (kittyBinCache === undefined) {
+    kittyBinCache = [env('CLAUDE_RESURRECT_KITTY'), '/Applications/kitty.app/Contents/MacOS/kitty',
+      home() + '/Applications/kitty.app/Contents/MacOS/kitty', '/opt/homebrew/bin/kitty', '/usr/local/bin/kitty']
+      .find(p => p && fileExists(p)) || null;
+  }
+  return kittyBinCache;
+}
+
 // ---- tmux ------------------------------------------------------------------
 
 let tmuxBinCache;
@@ -1236,6 +1265,7 @@ function nativeApps() {
   nativeAppsCache = new Set();
   if (versionAtLeast(appVersion(GHOSTTY_BUNDLE_ID) || '0', '1.3')) nativeAppsCache.add('ghostty');
   if (weztermBin()) nativeAppsCache.add('wezterm');
+  if (kittyBin()) nativeAppsCache.add('kitty');
   return nativeAppsCache;
 }
 
@@ -1493,6 +1523,35 @@ function runWezterm(a, state) {
   weztermSend(pane, a.command);
 }
 
+// ---- restore: kitty --------------------------------------------------------
+
+// kitty can only be scripted from outside with remote control set up, so all
+// kitty sessions open together from one session file, in a new kitty window.
+function runKitty(a, state) {
+  state.kitty.push(a);
+}
+
+function flushKitty(state, failures) {
+  if (!state.kitty.length) return;
+  const groups = [];
+  const index = {};
+  for (const a of state.kitty) {
+    if (!(a.group in index)) { index[a.group] = groups.length; groups.push([]); }
+    groups[index[a.group]].push({ title: a.entry.name || 'claude', cwd: a.entry.cwd, command: a.command });
+  }
+  const file = stateDir() + '/kitty-session.conf';
+  try {
+    writeText(file, kittySession(groups, userShell()));
+    const bin = kittyBin();
+    if (!bin) throw new Error('kitty not found (set CLAUDE_RESURRECT_KITTY to its path)');
+    const appPath = bin.includes('.app/') ? bin.replace(/\.app\/.*$/, '.app') : null;
+    if (appPath) runTool(['open', '-n', '-a', appPath, '--args', '--session', file]);
+    else sh(`nohup ${shellQuote(bin)} --session ${shellQuote(file)} >/dev/null 2>&1 &`);
+  } catch (e) {
+    for (const a of state.kitty) failures.push({ action: a, error: String(e) });
+  }
+}
+
 // ---- restore: tmux ---------------------------------------------------------
 
 function tmuxSend(socket, paneId, command) {
@@ -1535,11 +1594,11 @@ function runScreen(a, state) {
 
 function executePlan(plan) {
   const state = { groupWindows: {}, tmuxWindows: {}, tmuxCreated: new Set(), screenCreated: new Set(), notes: new Set(),
-    terminalNoTabs: false };
+    terminalNoTabs: false, kitty: [] };
   const failures = [];
   const pause = Number(env('CLAUDE_RESURRECT_DELAY') || '0.4');
   const run = { iterm: runIterm, terminal: runTerminal, ghostty: runGhostty, wezterm: runWezterm, tmux: runTmux,
-    screen: runScreen };
+    screen: runScreen, kitty: runKitty };
   for (const a of plan.actions) {
     try {
       run[a.target](a, state);
@@ -1548,6 +1607,7 @@ function executePlan(plan) {
     }
     if (pause > 0) delay(pause);
   }
+  flushKitty(state, failures);
   if (state.screenCreated.size) {
     state.notes.add('screen sessions were recreated in the background. Attach with: ' +
       [...state.screenCreated].map(n => 'screen -r ' + shellQuote(n)).join('  or  '));
@@ -1927,7 +1987,7 @@ Usage:
       -m, --match TEXT             Only sessions whose name, folder or tmux session contains TEXT
       -x, --exclude TEXT           Leave out sessions whose name, folder or tmux session contains TEXT
       --into APP                   Open every session in APP: iterm, terminal, ghostty, wezterm,
-                                   tmux or screen
+                                   kitty, tmux or screen
       --no-reuse                   Always open new tabs, never type into restored ones
   claude-resurrect list [--json]   Show saved snapshots and which one would be restored
   claude-resurrect save            Save the current tabs now
@@ -1942,7 +2002,7 @@ Usage:
   claude-resurrect version
 
 Terminals: iTerm2, Terminal.app, Ghostty, WezTerm, tmux and screen sessions come back
-where they were.
+where they were; kitty sessions reopen in a new kitty window.
 Sessions from other terminals (Warp, VS Code, ...) are reopened in
 iTerm2 or Terminal.app (set CLAUDE_RESURRECT_TERMINAL=iterm or terminal).
 
@@ -1953,7 +2013,7 @@ or into a new tab. Sessions that are already running are skipped, so running it
 twice is safe.
 
 Environment: CLAUDE_CONFIG_DIR, CLAUDE_RESURRECT_STATE_DIR, CLAUDE_RESURRECT_CLAUDE_CMD,
-CLAUDE_RESURRECT_TERMINAL, CLAUDE_RESURRECT_TMUX, CLAUDE_RESURRECT_SCREEN, CLAUDE_RESURRECT_WEZTERM.`;
+CLAUDE_RESURRECT_TERMINAL, CLAUDE_RESURRECT_TMUX, CLAUDE_RESURRECT_SCREEN, CLAUDE_RESURRECT_WEZTERM, CLAUDE_RESURRECT_KITTY.`;
 
 const COMMANDS = {
   restore: { run: cmdRestore, spec: {
