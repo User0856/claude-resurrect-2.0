@@ -19,7 +19,7 @@
 </p>
 <p align="center">
   <a href="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml"><img alt="Tests" src="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml/badge.svg"></a>
-  <img alt="Version 2.2.0" src="https://img.shields.io/badge/version-2.2.0-6d28d9">
+  <img alt="Version 2.2.1" src="https://img.shields.io/badge/version-2.2.1-6d28d9">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-zero-6d28d9">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6d28d9"></a>
 </p>

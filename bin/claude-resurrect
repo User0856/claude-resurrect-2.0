@@ -15,7 +15,7 @@ ObjC.import('AppKit');
 ObjC.import('stdlib');
 ObjC.import('unistd');
 
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 const ITERM_BUNDLE_ID = 'com.googlecode.iterm2';
 const TERMINAL_BUNDLE_ID = 'com.apple.Terminal';
 // Where a session ran. 'other' is any terminal without a scripting interface
@@ -1760,7 +1760,7 @@ function cmdUpdate() {
   const script = `curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | ` +
     `PREFIX=${shellQuote(prefix)} CLAUDE_RESURRECT_INTERVAL=${shellQuote(interval)} bash 2>&1`;
   let text;
-  try { text = app.doShellScript(script, { alteringLineEndings: true }); } catch (e) { err('Update failed: ' + e); return 1; }
+  try { text = app.doShellScript(script, { alteringLineEndings: false }); } catch (e) { err('Update failed: ' + e); return 1; }
   out(text.split('\n').filter(l => /Installed|Autosave agent|Saved|failed/i.test(l)).join('\n'));
   if ((readText(home() + '/.zshrc') || '').includes(HOOK_BEGIN)) cmdInstallHook();
   return 0;

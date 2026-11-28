@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.1 (2026-11-28)
+
+- `claude-resurrect update` prints a short summary instead of the installer's whole output on one line.
+
 ## 2.2.0 (2026-11-28)
 
 - **Reminder after a reboot**: `claude-resurrect install-hook` adds a few lines to `~/.zshrc` (and `~/.bash_profile` or fish, if you use them). After a reboot, the first terminal tab you open lists the sessions that were open and asks whether to restore them. Later tabs stay quiet: the check is plain shell and only the first one runs claude-resurrect. `uninstall-hook` removes it; the installer adds it with `CLAUDE_RESURRECT_HOOK=1`.
