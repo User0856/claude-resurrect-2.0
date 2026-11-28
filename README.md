@@ -33,7 +33,7 @@
 
 ## Why this exists
 
-iTerm2 is my favorite terminal. I keep a lot of Claude Code sessions open in it, one per tab, each in its own project, some running for days with a mountain of context behind them. Then macOS wants to restart, and every one of them is gone. Reopening them by hand means finding each folder and each session ID, tab after tab.
+iTerm2 is my favorite terminal. I keep a lot of Claude Code sessions open in it, one per tab, each in its own project, some running for days with a mountain of context behind them. But sometimes you just have to reboot, and every one of them is gone. Reopening them by hand means finding each folder and each session ID, tab after tab.
 
 tmux users have had [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect) for years. iTerm2 had nothing. There are already a few tools called claude-resurrect, but none of them did what I needed with iTerm2: after a full reboot, put every session back into *its own* tab and resume it. So I built my own and, with a nod to those that came first, called it 2.0.
 
@@ -151,13 +151,6 @@ flowchart LR
 4. **Pick the right snapshot.** After a reboot it restores the last snapshot from *before* the reboot. If instead sessions died during the current boot (iTerm2 crashed or was quit), it restores the newest one.
 5. **Restore.** If iTerm2 brought a tab back and it sits at a shell prompt, the command is typed there. Otherwise it opens new tabs, grouped into windows the way they were, with the same iTerm2 profile.
 
-## Tested for real
-
-- **A real macOS reboot:** every session came back in its own tab.
-- **End-to-end with real Claude Code:** [`tests/e2e-real-claude.sh`](tests/e2e-real-claude.sh) opens 5 named sessions (3 in one folder, 2 in another) and gives each a code word to remember. It then simulates a reboot twice: once with the tabs kept, once with the whole window gone. After each restore it checks the session ID, folder, tab order and tab name, and asks every session for its code word. 41 of 41 checks pass.
-- **iTerm2 integration:** [`tests/integration.sh`](tests/integration.sh) drives real iTerm2 windows with a stand-in Claude.
-- **Unit tests:** [`tests/unit.js`](tests/unit.js) covers the save, snapshot-choice and restore-planning logic. They run on every push.
-
 ## FAQ
 
 <details>
@@ -234,6 +227,6 @@ The whole tool is one file, [`bin/claude-resurrect`](bin/claude-resurrect). See 
 
 ## License
 
-[MIT](LICENSE). Made with Claude Code, for Claude Code users.
+[MIT](LICENSE).
 
 <sub>Claude Resurrect is a community project, not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic. iTerm2 is a project by George Nachman.</sub>
