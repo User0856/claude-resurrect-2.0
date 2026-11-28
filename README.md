@@ -119,10 +119,11 @@ It asks once per reboot, in one tab only. Other tabs open as fast as before: the
 |---|---|
 | `claude-resurrect` | Restore your sessions (same as `claude-resurrect restore`) |
 | `claude-resurrect --dry-run` | Show what would be restored, and the exact commands, without doing it |
-| `claude-resurrect list` | Show saved snapshots and which one would be restored |
+| `claude-resurrect list` | Show saved snapshots and which one would be restored (`--json` for scripts) |
 | `claude-resurrect --snapshot 3` | Restore snapshot #3 from `list` |
 | `claude-resurrect --latest` | Restore the newest snapshot, whatever the default rule would pick |
 | `claude-resurrect --match api` | Restore only sessions whose name, folder or tmux session contains "api" |
+| `claude-resurrect --exclude scratch` | Restore everything except sessions whose name, folder or tmux session contains "scratch" |
 | `claude-resurrect --into tmux` | Open every session in one app (`iterm`, `terminal` or `tmux`), whatever it ran in |
 | `claude-resurrect --no-reuse` | Always open new tabs instead of reusing restored ones |
 | `claude-resurrect save` | Save the current layout right now |
@@ -131,7 +132,17 @@ It asks once per reboot, in one tab only. Other tabs open as fast as before: the
 | `claude-resurrect uninstall-agent` | Stop autosaving (snapshots are kept) |
 | `claude-resurrect install-hook` | After a reboot, the first new tab offers to restore ([details](#get-asked-automatically)) |
 | `claude-resurrect uninstall-hook` | Remove that reminder |
+| `claude-resurrect update` | Install the newest version from GitHub, keeping your settings |
+| `claude-resurrect completion zsh` | Print tab completion for zsh, bash or fish ([how to install](#tab-completion)) |
 | `claude-resurrect help` | Help |
+
+### Tab completion
+
+```sh
+claude-resurrect completion zsh > "${fpath[1]}/_claude-resurrect"                     # zsh
+claude-resurrect completion bash >> ~/.bash_profile                                     # bash
+claude-resurrect completion fish > ~/.config/fish/completions/claude-resurrect.fish   # fish
+```
 
 ## Supported terminals
 

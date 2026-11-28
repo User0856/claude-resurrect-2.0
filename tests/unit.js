@@ -10,7 +10,7 @@ function loadLib(path) {
     'isSameProcess', 'buildSnapshot', 'snapshotSignature', 'decideSave', 'selectSnapshot', 'historyToPrune',
     'buildCommand', 'planRestore', 'parsePsLines', 'parseEnvLines', 'idleTtysFromPs', 'bootTimeFromSysctl',
     'historyFileName', 'parseArgs', 'termOf', 'normalizeTarget', 'appLabelFromEnv', 'restoreTarget', 'pickFallback',
-    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind'];
+    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript'];
   // eslint-disable-next-line no-eval
   return eval(src + '\n;({' + names.join(',') + '})');
 }
@@ -442,6 +442,16 @@ function run(argv) {
   test('shellPidsByTty keeps the newest shell', () => eq(L.shellPidsByTty(
     'ttys040 100 login\nttys040 101 -zsh\nttys040 150 bash\nttys041 200 /usr/local/bin/claude\n?? 1 launchd\n'), { '/dev/ttys040': 150 }));
   test('parseLsofCwd', () => eq(L.parseLsofCwd('p101\nfcwd\nn/w/my dir\np150\nfcwd\nn/w/b\n'), { 101: '/w/my dir', 150: '/w/b' }));
+
+  test('plan --exclude leaves out matches', () => {
+    const p = L.planRestore(multi, mlive, Object.assign({ exclude: 'x' }, mopts));
+    eq(p.actions.map(a => a.entry.sessionId).sort(), ['S-I', 'S-INNER', 'S-T1', 'S-T2', 'S-WARP']);
+    eq(p.skipped.filter(s => s.reason === 'excluded by --exclude').length, 3);
+  });
+  test('completionScript for each shell lists the commands', () => {
+    for (const sh of ['zsh', 'bash', 'fish']) ok(/install-hook/.test(L.completionScript(sh)) && /--into/.test(L.completionScript(sh)), sh);
+    eq(L.completionScript('tcsh'), null);
+  });
 
   // ---- reminder hook ----
   test('hookSnippet is delimited and calls remind --ask', () => {

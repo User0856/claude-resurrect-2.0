@@ -421,6 +421,7 @@ function planRestore(snap, live, opts) {
     (a.window - b.window) || (a.tab - b.tab) || (a.pane - b.pane));
   for (const e of entries) {
     if (!entryMatches(e, opts.match)) { skipped.push({ entry: e, reason: 'does not match --match' }); continue; }
+    if (opts.exclude && entryMatches(e, opts.exclude)) { skipped.push({ entry: e, reason: 'excluded by --exclude' }); continue; }
     if (seen.has(e.sessionId)) { skipped.push({ entry: e, reason: 'duplicate in snapshot' }); continue; }
     seen.add(e.sessionId);
     if (live.sessionIds.has(e.sessionId)) { skipped.push({ entry: e, reason: 'already running' }); continue; }
@@ -1086,7 +1087,8 @@ function cmdRestore(opts) {
   const now = Date.now();
   const fallback = fallbackTarget();
   const planOpts = {
-    noReuse: !!opts.noReuse, into, fallback, match: opts.match || null, claudeCmd: claudeCmd(), dirExists, transcriptExists,
+    noReuse: !!opts.noReuse, into, fallback, match: opts.match || null, exclude: opts.exclude || null,
+    claudeCmd: claudeCmd(), dirExists, transcriptExists,
     callerGuid: sessionGuidFromEnv(env('ITERM_SESSION_ID')), callerTmuxPane: env('TMUX_PANE'),
     callerTty: callerTty(),
   };
@@ -1113,11 +1115,12 @@ function cmdRestore(opts) {
 
   out(`Snapshot #${c.pick.index + 1} of ${c.history.length} (${c.pick.reason}), saved ${relativeTime(Date.parse(snap.savedAt), now)}, ` +
       `last confirmed ${relativeTime(Date.parse(snap.lastSeenAt || snap.savedAt), now)}.`);
-  const filtered = plan.skipped.filter(s => s.reason === 'does not match --match').length;
+  const isFilter = s => /--match|--exclude/.test(s.reason);
+  const filtered = plan.skipped.filter(isFilter).length;
   for (const s of plan.skipped) {
-    if (s.reason !== 'does not match --match') out(`  ${'skip'.padEnd(8)} ${describeEntry(s.entry)}: ${s.reason}`);
+    if (!isFilter(s)) out(`  ${'skip'.padEnd(8)} ${describeEntry(s.entry)}: ${s.reason}`);
   }
-  if (filtered) out(`  (${filtered} session(s) left out by --match)`);
+  if (filtered) out(`  (${filtered} session(s) left out by ${opts.match && opts.exclude ? '--match/--exclude' : opts.match ? '--match' : '--exclude'})`);
   for (const a of plan.actions) {
     out(`  ${(dry ? 'would' : 'resume').padEnd(8)} ${describeEntry(a.entry)} -> ${describeAction(a)}${a.resume ? '' : ' (no saved conversation, starting fresh)'}`);
     if (dry) out(`           $ ${a.command}`);
@@ -1410,9 +1413,108 @@ function cmdUninstallHook() {
   return 0;
 }
 
+// ---- update and completion -------------------------------------------------
+
+const REPO = 'User0856/claude-resurrect-2.0';
+
+function cmdUpdate() {
+  const exe = selfPath();
+  if (!exe) { err('Cannot find the installed claude-resurrect. Reinstall with the one-liner from the README.'); return 1; }
+  const prefix = exe.replace(/\/bin\/[^\/]+$/, '');
+  const plist = readText(agentPlistPath()) || '';
+  const m = plist.match(/<key>StartInterval<\/key><integer>(\d+)<\/integer>/);
+  const interval = m ? m[1] : String(DEFAULT_INTERVAL);
+  out(`Updating ${shortPath(exe)} from github.com/${REPO} (now ${VERSION})...`);
+  const script = `curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | ` +
+    `PREFIX=${shellQuote(prefix)} CLAUDE_RESURRECT_INTERVAL=${shellQuote(interval)} bash 2>&1`;
+  let text;
+  try { text = app.doShellScript(script, { alteringLineEndings: true }); } catch (e) { err('Update failed: ' + e); return 1; }
+  out(text.split('\n').filter(l => /Installed|Autosave agent|Saved|failed/i.test(l)).join('\n'));
+  if ((readText(home() + '/.zshrc') || '').includes(HOOK_BEGIN)) cmdInstallHook();
+  return 0;
+}
+
+const SUBCOMMANDS = ['restore', 'list', 'save', 'status', 'install-agent', 'uninstall-agent', 'install-hook',
+  'uninstall-hook', 'remind', 'update', 'completion', 'version', 'help'];
+const RESTORE_OPTIONS = ['--dry-run', '--latest', '--snapshot', '--match', '--exclude', '--into', '--no-reuse'];
+
+function completionScript(shell) {
+  const cmds = SUBCOMMANDS.join(' ');
+  const opts = RESTORE_OPTIONS.join(' ');
+  const targets = RESTORE_TARGETS.join(' ');
+  if (shell === 'zsh') {
+    return `#compdef claude-resurrect
+# zsh completion for claude-resurrect. Install:
+#   claude-resurrect completion zsh > "\${fpath[1]}/_claude-resurrect"
+_claude-resurrect() {
+  local -a cmds; cmds=(${cmds})
+  if [[ $words[CURRENT-1] == --into ]]; then compadd ${targets}; return; fi
+  if [[ $words[CURRENT-1] == completion ]]; then compadd zsh bash fish; return; fi
+  if (( CURRENT == 2 )); then compadd -a cmds; compadd -- ${opts}; return; fi
+  case $words[2] in
+    restore|-*) compadd -- ${opts} ;;
+    list) compadd -- --json --latest --snapshot ;;
+    remind) compadd -- --ask ;;
+    install-agent) compadd -- --interval ;;
+  esac
+}
+compdef _claude-resurrect claude-resurrect
+`;
+  }
+  if (shell === 'bash') {
+    return `# bash completion for claude-resurrect. Install:
+#   claude-resurrect completion bash >> ~/.bash_profile
+_claude_resurrect() {
+  local cur="\${COMP_WORDS[COMP_CWORD]}" prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  case "$prev" in
+    --into) COMPREPLY=($(compgen -W "${targets}" -- "$cur")); return ;;
+    completion) COMPREPLY=($(compgen -W "zsh bash fish" -- "$cur")); return ;;
+  esac
+  if [ "$COMP_CWORD" -eq 1 ]; then COMPREPLY=($(compgen -W "${cmds} ${opts}" -- "$cur")); return; fi
+  case "\${COMP_WORDS[1]}" in
+    restore|-*) COMPREPLY=($(compgen -W "${opts}" -- "$cur")) ;;
+    list) COMPREPLY=($(compgen -W "--json --latest --snapshot" -- "$cur")) ;;
+    remind) COMPREPLY=($(compgen -W "--ask" -- "$cur")) ;;
+  esac
+}
+complete -F _claude_resurrect claude-resurrect
+`;
+  }
+  if (shell === 'fish') {
+    const lines = ['# fish completion for claude-resurrect. Install:',
+      '#   claude-resurrect completion fish > ~/.config/fish/completions/claude-resurrect.fish',
+      'complete -c claude-resurrect -f'];
+    for (const c of SUBCOMMANDS) lines.push(`complete -c claude-resurrect -n __fish_use_subcommand -a ${c}`);
+    for (const o of RESTORE_OPTIONS) {
+      const arg = /snapshot|match|exclude|into/.test(o) ? ' -r' : '';
+      lines.push(`complete -c claude-resurrect -n '__fish_use_subcommand; or __fish_seen_subcommand_from restore' -l ${o.slice(2)}${arg}`);
+    }
+    lines.push(`complete -c claude-resurrect -n '__fish_seen_subcommand_from completion' -a 'zsh bash fish'`);
+    lines.push(`complete -c claude-resurrect -n '__fish_seen_subcommand_from list' -l json`);
+    return lines.join('\n') + '\n';
+  }
+  return null;
+}
+
+function cmdCompletion(opts, args) {
+  const text = completionScript(args[0] || (env('SHELL') || '').split('/').pop());
+  if (!text) { err('claude-resurrect: completion expects zsh, bash or fish'); return 2; }
+  $.NSFileHandle.fileHandleWithStandardOutput.writeData($(text).dataUsingEncoding($.NSUTF8StringEncoding));
+  return 0;
+}
+
 function cmdList(opts) {
   const live = liveState();
   const c = chooseSnapshot(opts, live);
+  if (opts.json) {
+    out(JSON.stringify({
+      snapshots: c.history.map((h, i) => Object.assign({ number: i + 1, file: h.name,
+        beforeThisBoot: !!(live.boot && Date.parse(h.snap.savedAt) < live.boot) }, h.snap)),
+      restores: c.pick ? { number: c.pick.index + 1, reason: c.pick.reason } : null,
+      running: [...live.sessionIds],
+    }, null, 2));
+    return 0;
+  }
   if (c.error && !c.history.length) { out(c.error); return 0; }
   if (c.error) { err(c.error); return 1; }
   const now = Date.now();
@@ -1548,9 +1650,10 @@ Usage:
       --latest                     Use the newest snapshot instead of the pre-reboot one
       -s, --snapshot N             Use snapshot #N from \`claude-resurrect list\`
       -m, --match TEXT             Only sessions whose name, folder or tmux session contains TEXT
+      -x, --exclude TEXT           Leave out sessions whose name, folder or tmux session contains TEXT
       --into APP                   Open every session in APP: iterm, terminal or tmux
       --no-reuse                   Always open new tabs, never type into restored ones
-  claude-resurrect list            Show saved snapshots and which one would be restored
+  claude-resurrect list [--json]   Show saved snapshots and which one would be restored
   claude-resurrect save            Save the current tabs now
   claude-resurrect status          Check the autosave agent, terminal access and snapshots
   claude-resurrect install-agent [--interval SECONDS]   Start autosaving (default ${DEFAULT_INTERVAL}s)
@@ -1558,6 +1661,8 @@ Usage:
   claude-resurrect install-hook    After a reboot, the first new tab offers to restore (zsh, bash, fish)
   claude-resurrect uninstall-hook  Remove that again
   claude-resurrect remind [--ask]  Say whether pre-reboot sessions are waiting (what the hook runs)
+  claude-resurrect update          Install the newest version from GitHub (keeps your settings)
+  claude-resurrect completion SHELL  Print tab completion for zsh, bash or fish
   claude-resurrect version
 
 Terminals: iTerm2, Terminal.app and tmux sessions come back where they were.
@@ -1576,8 +1681,11 @@ CLAUDE_RESURRECT_TERMINAL, CLAUDE_RESURRECT_TMUX.`;
 const COMMANDS = {
   restore: { run: cmdRestore, spec: {
     flags: { '--dry-run': 'dryRun', '-n': 'dryRun', '--latest': 'latest', '--no-reuse': 'noReuse' },
-    values: { '--snapshot': 'snapshot', '-s': 'snapshot', '--match': 'match', '-m': 'match', '--into': 'into' } } },
-  list: { run: cmdList, spec: { flags: { '--latest': 'latest' }, values: { '--snapshot': 'snapshot', '-s': 'snapshot' } } },
+    values: { '--snapshot': 'snapshot', '-s': 'snapshot', '--match': 'match', '-m': 'match', '--into': 'into',
+      '--exclude': 'exclude', '-x': 'exclude' } } },
+  list: { run: cmdList, spec: { flags: { '--latest': 'latest', '--json': 'json' }, values: { '--snapshot': 'snapshot', '-s': 'snapshot' } } },
+  update: { run: cmdUpdate, spec: {} },
+  completion: { run: cmdCompletion, spec: {}, positional: true },
   save: { run: cmdSave, spec: { flags: { '--auto': 'auto', '--quiet': 'quiet' } } },
   status: { run: cmdStatus, spec: {} },
   'install-agent': { run: cmdInstallAgent, spec: { values: { '--interval': 'interval' } } },
@@ -1596,7 +1704,9 @@ function main(argv) {
   const cmd = named ? argv[0] : 'restore';
   const command = COMMANDS[cmd];
   if (!command) { err(`claude-resurrect: unknown command: ${cmd}\nRun \`claude-resurrect help\` for usage.`); return 2; }
-  const parsed = parseArgs(named ? argv.slice(1) : argv, command.spec);
+  const rest = named ? argv.slice(1) : argv;
+  if (command.positional) return command.run({}, rest);
+  const parsed = parseArgs(rest, command.spec);
   if (parsed.error) { err(`claude-resurrect: ${parsed.error}\nRun \`claude-resurrect help\` for usage.`); return 2; }
   return command.run(parsed.opts);
 }
