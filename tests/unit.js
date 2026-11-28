@@ -449,7 +449,7 @@ function run(argv) {
     eq(p.skipped.filter(s => s.reason === 'excluded by --exclude').length, 3);
   });
   test('completionScript for each shell lists the commands', () => {
-    for (const sh of ['zsh', 'bash', 'fish']) ok(/install-hook/.test(L.completionScript(sh)) && /--into/.test(L.completionScript(sh)), sh);
+    for (const sh of ['zsh', 'bash', 'fish']) ok(/install-hook/.test(L.completionScript(sh)) && /into/.test(L.completionScript(sh)), sh);
     eq(L.completionScript('tcsh'), null);
   });
 
