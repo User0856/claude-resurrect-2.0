@@ -136,6 +136,7 @@ These launch flags are carried over: `--model`, `--permission-mode`, `--dangerou
 ## How it works
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#2c1450', 'primaryTextColor': '#f3e8ff', 'primaryBorderColor': '#a855f7', 'lineColor': '#a855f7', 'edgeLabelBackground': '#1a0f2e', 'fontFamily': 'ui-monospace, Menlo, monospace'}}}%%
 flowchart LR
     A["Claude Code writes<br/>~/.claude/sessions/PID.json"] --> B["Autosave agent<br/>every 30 s"]
     I["iTerm2 tab layout"] --> B

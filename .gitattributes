@@ -1,0 +1,5 @@
+# The tool is a JavaScript for Automation script without a .js extension.
+bin/claude-resurrect linguist-language=JavaScript
+# The artwork generator is not part of the tool.
+assets/src/** linguist-documentation
+assets/*.svg linguist-generated
