@@ -3,6 +3,7 @@
 ## 2.2.0 (2026-11-28)
 
 - **Reminder after a reboot**: `claude-resurrect install-hook` adds a few lines to `~/.zshrc` (and `~/.bash_profile` or fish, if you use them). After a reboot, the first terminal tab you open lists the sessions that were open and asks whether to restore them. Later tabs stay quiet: the check is plain shell and only the first one runs claude-resurrect. `uninstall-hook` removes it; the installer adds it with `CLAUDE_RESURRECT_HOOK=1`.
+- **Ghostty** 1.3 or newer: sessions are saved per window, tab and split pane through Ghostty's scripting support, go back into the idle tab in their folder, and missing ones open in new Ghostty windows and tabs. Sessions saved earlier as "another terminal: Ghostty" now reopen in Ghostty too.
 - **GNU screen**: sessions inside screen are saved with their screen session and window, and the screen session is rebuilt in the background after a reboot (`screen -r` to attach). `--into screen` works too.
 - `--exclude TEXT` leaves sessions out, the opposite of `--match`.
 - `list --json` prints the snapshots and which one would be restored, for scripts.

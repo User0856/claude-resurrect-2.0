@@ -10,7 +10,7 @@ function loadLib(path) {
     'isSameProcess', 'buildSnapshot', 'snapshotSignature', 'decideSave', 'selectSnapshot', 'historyToPrune',
     'buildCommand', 'planRestore', 'parsePsLines', 'parseEnvLines', 'idleTtysFromPs', 'bootTimeFromSysctl',
     'historyFileName', 'parseArgs', 'termOf', 'normalizeTarget', 'appLabelFromEnv', 'restoreTarget', 'pickFallback',
-    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript', 'parseScreenLs', 'shellWrap'];
+    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript', 'parseScreenLs', 'shellWrap', 'versionAtLeast', 'panesOf'];
   // eslint-disable-next-line no-eval
   return eval(src + '\n;({' + names.join(',') + '})');
 }
@@ -364,7 +364,7 @@ function run(argv) {
     L.appLabelFromEnv({ TERM_PROGRAM: 'ghostty' }), L.appLabelFromEnv({ KITTY_WINDOW_ID: '1' }),
     L.appLabelFromEnv({ __CFBundleIdentifier: 'com.mitchellh.ghostty' }), L.appLabelFromEnv({ TERM_PROGRAM: 'Odd' }),
     L.appLabelFromEnv({})], ['Ghostty', 'kitty', 'Ghostty', 'Odd', null]));
-  test('normalizeTarget', () => eq(['iTerm2', 'Terminal.app', 'tmux', 'kitty', null].map(L.normalizeTarget), ['iterm', 'terminal', 'tmux', null, null]));
+  test('normalizeTarget', () => eq(['iTerm2', 'Terminal.app', 'tmux', 'kitty', 'warp', null].map(L.normalizeTarget), ['iterm', 'terminal', 'tmux', 'kitty', null, null]));
   test('pickFallback: override, then caller terminal, then iTerm2 if installed', () => eq([
     L.pickFallback({ override: 'terminal', callerTermProgram: 'iTerm.app', itermInstalled: true }),
     L.pickFallback({ override: 'tmux', callerTermProgram: 'Apple_Terminal', itermInstalled: true }),
@@ -452,6 +452,41 @@ function run(argv) {
     for (const sh of ['zsh', 'bash', 'fish']) ok(/install-hook/.test(L.completionScript(sh)) && /into/.test(L.completionScript(sh)), sh);
     eq(L.completionScript('tcsh'), null);
   });
+
+  // ---- Ghostty (and folder-matched terminals with panes) ----
+  const ghLayouts = { ghostty: { windows: [
+    { id: 'tab-group-b', tabs: [{ panes: [{ id: 'T3', tty: '/dev/ttys072', cwd: '/w/g3' }] }] },
+    { id: 'tab-group-a', tabs: [{ panes: [{ id: 'T1', tty: '/dev/ttys070', cwd: '/w/g1' }, { id: 'T2', tty: '/dev/ttys071', cwd: '/w/g2' }] }] },
+  ] } };
+  const gh = L.buildSnapshot({
+    sessionFiles: [file(90, 'S-G1', '/w/g1'), file(91, 'S-G2', '/w/g2'), file(92, 'S-G3', '/w/g3')],
+    procs: { 90: proc(90, 'ttys070', 'claude'), 91: proc(91, 'ttys071', 'claude'), 92: proc(92, 'ttys072', 'claude') },
+    layouts: ghLayouts, nowMs: NOW,
+  });
+  test('ghostty: sessions by tty, windows sorted by id, split panes kept', () =>
+    eq(gh.entries.map(e => [e.sessionId, e.terminal, e.window, e.tab, e.pane]),
+      [['S-G1', 'ghostty', 0, 0, 0], ['S-G2', 'ghostty', 0, 0, 1], ['S-G3', 'ghostty', 1, 0, 0]]));
+  test('ghostty: reuse the idle terminal in the session folder (cwd from Ghostty itself)', () => {
+    const live = { sessionIds: new Set(), idleTtys: new Set(['/dev/ttys080']),
+      layouts: { ghostty: { windows: [{ id: 'W', tabs: [{ panes: [{ id: 'X', tty: '/dev/ttys080', cwd: '/w/g3' }] }] }] } } };
+    const p = L.planRestore(gh, live, base);
+    eq(p.actions.map(a => [a.entry.sessionId, a.target, a.kind]),
+      [['S-G3', 'ghostty', 'reuse'], ['S-G1', 'ghostty', 'new-window'], ['S-G2', 'ghostty', 'group-tab']]);
+  });
+  test('ghostty: other-terminal entries from Ghostty go to Ghostty only when it can be scripted', () => {
+    const snapO = { entries: [{ terminal: 'other', app: 'Ghostty', window: 0, tab: 0, pane: 0, sessionId: 'S-O', cwd: '/w/o', args: [] }] };
+    const live0 = { sessionIds: new Set(), idleTtys: new Set(), layouts: {} };
+    eq(L.planRestore(snapO, live0, Object.assign({ fallback: 'iterm', nativeApps: new Set(['ghostty']) }, base)).actions[0].target, 'ghostty');
+    eq(L.planRestore(snapO, live0, Object.assign({ fallback: 'iterm', nativeApps: new Set() }, base)).actions[0].target, 'iterm');
+  });
+  test('pickFallback: from inside Ghostty, Ghostty', () => eq([
+    L.pickFallback({ callerTermProgram: 'ghostty', itermInstalled: true, nativeApps: new Set(['ghostty']) }),
+    L.pickFallback({ callerTermProgram: 'ghostty', itermInstalled: true, nativeApps: new Set() }),
+    L.pickFallback({ override: 'ghostty', itermInstalled: true, nativeApps: new Set() }),
+  ], ['ghostty', 'iterm', 'iterm']));
+  test('versionAtLeast', () => eq([L.versionAtLeast('1.4.0', '1.3'), L.versionAtLeast('1.2.9', '1.3'), L.versionAtLeast('1.10', '1.3'), L.versionAtLeast('0', '1.3')],
+    [true, false, true, false]));
+  test('panesOf: Terminal tabs have one tty', () => eq(L.panesOf({ tty: '/dev/x' }), [{ tty: '/dev/x' }]));
 
   // ---- GNU screen ----
   const scr = L.buildSnapshot({

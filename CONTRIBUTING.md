@@ -11,6 +11,7 @@ Thanks for helping raise more sessions from the dead.
 | `tests/unit.js` | Unit tests for the pure logic (no terminal needed) |
 | `tests/integration.sh` | Drives real iTerm2 windows with `tests/fixtures/fake-claude` |
 | `tests/integration-terminals.sh` | Same for Terminal.app, a private tmux server and the fallback for other terminals |
+| `tests/integration-apps.sh` | Same for Ghostty (and other installed apps); skips apps that are not installed |
 | `tests/integration-screen.sh` | Same for GNU screen, with `tests/fixtures/fake-claude.c` compiled on the fly |
 
 The Perl stand-in is enough for most tests. macOS hides the environment of Apple's own binaries (`/usr/bin/perl`, shells, `sleep`) from `ps -E`, though, so a test that depends on a session's environment variables needs the compiled one. Real Claude Code is not an Apple binary, so this only matters in tests.

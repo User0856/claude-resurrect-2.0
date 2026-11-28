@@ -1,6 +1,6 @@
 #!/usr/bin/osascript -l JavaScript
 // Claude Resurrect: bring Claude Code sessions back into their terminal tabs
-// after a reboot. Supports iTerm2, Terminal.app, tmux and GNU screen on macOS; sessions
+// after a reboot. Supports iTerm2, Terminal.app, Ghostty, tmux and GNU screen on macOS; sessions
 // from any other terminal are reopened in iTerm2 or Terminal.app.
 //
 // A background job records which tab or pane runs which Claude Code session.
@@ -20,11 +20,20 @@ const ITERM_BUNDLE_ID = 'com.googlecode.iterm2';
 const TERMINAL_BUNDLE_ID = 'com.apple.Terminal';
 // Where a session ran. 'other' is any terminal without a scripting interface
 // (Warp, Ghostty, VS Code, ...): those sessions are reopened in a fallback.
-const TERMINAL_ORDER = ['iterm', 'terminal', 'tmux', 'screen', 'other'];
-const TERMINAL_LABEL = { iterm: 'iTerm2', terminal: 'Terminal', tmux: 'tmux', screen: 'screen', other: 'another terminal' };
-const RESTORE_TARGETS = ['iterm', 'terminal', 'tmux', 'screen'];
+const TERMINAL_ORDER = ['iterm', 'terminal', 'ghostty', 'wezterm', 'tmux', 'screen', 'other'];
+// Terminals whose layout is windows > tabs > panes with a tty each, and whose
+// tabs are matched after a restart by folder (they keep no tab id across it).
+const FOLDER_MATCHED = ['terminal', 'ghostty', 'wezterm'];
+const TERMINAL_LABEL = { iterm: 'iTerm2', terminal: 'Terminal', tmux: 'tmux', screen: 'screen', other: 'another terminal',
+  wezterm: 'WezTerm', kitty: 'kitty', ghostty: 'Ghostty' };
+const RESTORE_TARGETS = ['iterm', 'terminal', 'tmux', 'screen', 'wezterm', 'kitty', 'ghostty'];
+// Apps without a layout to read: their sessions are saved as 'other' with the
+// app's name, and reopened in that app when it can open tabs from outside.
+const APP_TARGETS = { WezTerm: 'wezterm', kitty: 'kitty', Ghostty: 'ghostty' };
+const GHOSTTY_BUNDLE_ID = 'com.mitchellh.ghostty';
 const TARGET_ALIASES = { iterm: 'iterm', iterm2: 'iterm', 'iterm.app': 'iterm', terminal: 'terminal',
-  'terminal.app': 'terminal', apple_terminal: 'terminal', tmux: 'tmux', screen: 'screen' };
+  'terminal.app': 'terminal', apple_terminal: 'terminal', tmux: 'tmux', screen: 'screen', wezterm: 'wezterm',
+  kitty: 'kitty', ghostty: 'ghostty' };
 const TERM_PROGRAM_NAMES = { 'iTerm.app': 'iTerm2', Apple_Terminal: 'Terminal', WarpTerminal: 'Warp',
   vscode: 'VS Code', ghostty: 'Ghostty', WezTerm: 'WezTerm', Hyper: 'Hyper', Tabby: 'Tabby', zed: 'Zed',
   rio: 'Rio', tmux: 'tmux', kitty: 'kitty', alacritty: 'Alacritty' };
@@ -153,6 +162,9 @@ function compareKeys(a, b) {
   return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
 }
 
+// A tab's panes; Terminal.app tabs have a single tty and no panes.
+function panesOf(tab) { return tab.panes || [{ tty: tab.tty }]; }
+
 function ttyNumber(tty) {
   const m = String(tty || '').match(/(\d+)$/);
   return m ? Number(m[1]) : 0;
@@ -191,14 +203,15 @@ function buildSnapshot({ sessionFiles, procs, layout, layouts, nowMs, bootMs }) 
       itermByGuid[s.id] = loc;
     })));
   }
-  if (lay.terminal) {
-    // Sorted by id (creation order), so switching windows does not reorder them.
-    const windows = lay.terminal.windows.slice().sort((a, b) => Number(a.id) - Number(b.id));
-    windows.forEach((w, wi) => w.tabs.forEach((t, ti) => {
-      if (t.tty && !byTty[t.tty]) {
-        byTty[t.tty] = { terminal: 'terminal', windowKey: wi, windowId: w.id, tab: ti, pane: 0, key: 'terminal:' + t.tty };
+  for (const term of FOLDER_MATCHED) {
+    if (!lay[term]) continue;
+    // Sorted by id, so switching windows does not reorder them.
+    const windows = lay[term].windows.slice().sort((a, b) => compareKeys(a.id, b.id));
+    windows.forEach((w, wi) => w.tabs.forEach((t, ti) => panesOf(t).forEach((p, pi) => {
+      if (p.tty && !byTty[p.tty]) {
+        byTty[p.tty] = { terminal: term, windowKey: wi, windowId: w.id, tab: ti, pane: pi, key: term + ':' + p.tty };
       }
-    }));
+    })));
   }
 
   // Attach each live Claude process to a tab or pane.
@@ -257,7 +270,7 @@ function buildSnapshot({ sessionFiles, procs, layout, layouts, nowMs, bootMs }) 
     const tKey = wKey + '\u0002' + c.loc.tab;
     if (!(tKey in tabIndex)) tabIndex[tKey] = Object.keys(tabIndex).filter(k => k.split('\u0002')[0] === wKey).length;
     const d = c.file.data;
-    const e = { terminal: t, window: windowIndex[wKey], tab: tabIndex[tKey], pane: t === 'iterm' ? c.loc.pane : 0 };
+    const e = { terminal: t, window: windowIndex[wKey], tab: tabIndex[tKey], pane: t === 'other' ? 0 : c.loc.pane };
     if (t === 'iterm') {
       Object.assign(e, { itermSessionId: c.loc.session.id, itermWindowId: c.loc.windowId,
         profile: c.loc.session.profile || null, title: c.loc.session.name || null });
@@ -373,19 +386,39 @@ function buildCommand(entry, claudeCmd, transcriptExists) {
 }
 
 // Which app a session reopens in: --into, else where it ran, else the fallback.
+//   opts.nativeApps: Set of APP_TARGETS values usable here (installed); when
+//   absent, sessions from those apps go to the fallback.
 function restoreTarget(entry, opts) {
   if (opts.into) return opts.into;
   const t = termOf(entry);
-  return t === 'other' ? (opts.fallback || 'iterm') : t;
+  if (t !== 'other') return t;
+  const app = APP_TARGETS[entry.app];
+  if (app && opts.nativeApps && opts.nativeApps.has(app)) return app;
+  return opts.fallback || 'iterm';
 }
 
 // Where sessions from terminals that cannot be scripted are reopened.
-function pickFallback({ override, callerTermProgram, itermInstalled }) {
+//   nativeApps: Set of APP_TARGETS values usable here.
+function pickFallback({ override, callerTermProgram, itermInstalled, nativeApps }) {
+  const native = nativeApps || new Set();
   const o = normalizeTarget(override);
-  if (o && o !== 'tmux') return o;
+  if (o && o !== 'tmux' && o !== 'screen' && (!Object.values(APP_TARGETS).includes(o) || native.has(o))) return o;
   if (callerTermProgram === 'iTerm.app') return 'iterm';
   if (callerTermProgram === 'Apple_Terminal') return 'terminal';
+  const callerApp = APP_TARGETS[TERM_PROGRAM_NAMES[callerTermProgram]];
+  if (callerApp && native.has(callerApp)) return callerApp;
   return itermInstalled ? 'iterm' : 'terminal';
+}
+
+// "1.10.2" >= "1.3"
+function versionAtLeast(version, min) {
+  const a = String(version || '').split('.').map(Number);
+  const b = String(min).split('.').map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] || 0, y = b[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return true;
 }
 
 // --match: case-insensitive text in the session's name, tab title, folder or id.
@@ -446,10 +479,12 @@ function planRestore(snap, live, opts) {
       itermByGuid[s.id] = { windowId: w.id, session: s };
     }
   }
-  const terminalTabs = [];
-  if (lay.terminal) {
-    for (const w of lay.terminal.windows.slice().sort((a, b) => Number(a.id) - Number(b.id))) {
-      for (const t of w.tabs) terminalTabs.push({ windowId: w.id, tty: t.tty });
+  const folderPanes = {}; // terminal -> [{windowId, tty, id, cwd}] in window/tab order
+  for (const term of FOLDER_MATCHED) {
+    folderPanes[term] = [];
+    if (!lay[term]) continue;
+    for (const w of lay[term].windows.slice().sort((a, b) => compareKeys(a.id, b.id))) {
+      for (const t of w.tabs) for (const p of panesOf(t)) folderPanes[term].push({ windowId: w.id, tty: p.tty, id: p.id, cwd: p.cwd });
     }
   }
   const tmuxPanes = {};
@@ -480,14 +515,15 @@ function planRestore(snap, live, opts) {
         if (!(groupOf(e, target) in windowForGroup)) windowForGroup[groupOf(e, target)] = hit.windowId;
         actions.push({ target, kind: 'reuse', entry: e, itermSessionId: e.itermSessionId, tty: hit.session.tty });
       }
-    } else if (target === 'terminal') {
-      // Terminal.app keeps no tab id across a restart, but it reopens each tab
-      // in its last folder: an idle tab in the session's folder is its tab.
-      const hit = terminalTabs.find(t => idle.has(t.tty) && !reused.has('t:' + t.tty) && cwdOfTty[t.tty] === e.cwd);
+    } else if (FOLDER_MATCHED.includes(target)) {
+      // These keep no tab id across a restart, but reopen each tab in its last
+      // folder: an idle tab in the session's folder is its tab.
+      const hit = folderPanes[target].find(p => idle.has(p.tty) && !reused.has('t:' + p.tty) &&
+        (p.cwd || cwdOfTty[p.tty]) === e.cwd);
       if (hit) {
         reused.add('t:' + hit.tty);
         if (!(groupOf(e, target) in windowForGroup)) windowForGroup[groupOf(e, target)] = hit.windowId;
-        actions.push({ target, kind: 'reuse', entry: e, tty: hit.tty });
+        actions.push({ target, kind: 'reuse', entry: e, tty: hit.tty, paneId: hit.id });
       }
     } else if (target === 'tmux' && e.tmux) {
       const p = tmuxPanes[[e.tmux.socket, e.tmux.session, e.tmux.windowIndex, e.tmux.paneIndex].join('\u0000')];
@@ -825,7 +861,7 @@ function appRunning(bundleId) {
 function appInstalled(bundleId) {
   try { return !$.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(bundleId).isNil(); } catch (e) { return false; }
 }
-const BUNDLE_OF = { iterm: ITERM_BUNDLE_ID, terminal: TERMINAL_BUNDLE_ID };
+const BUNDLE_OF = { iterm: ITERM_BUNDLE_ID, terminal: TERMINAL_BUNDLE_ID, ghostty: GHOSTTY_BUNDLE_ID };
 
 function automationError(e, label) {
   const msg = String(e);
@@ -877,6 +913,26 @@ function readTerminalLayout() {
     return { layout: { windows } };
   } catch (e) {
     return { error: automationError(e, 'Terminal') };
+  }
+}
+
+// Ghostty 1.3+ has a scripting dictionary with windows, tabs and terminals.
+// Returns {layout} or {error}. Never launches Ghostty.
+function readGhosttyLayout() {
+  if (!appRunning(GHOSTTY_BUNDLE_ID)) return { error: 'Ghostty is not running' };
+  try {
+    const g = Application(GHOSTTY_BUNDLE_ID);
+    const wids = g.windows.id();
+    const ids = g.windows.tabs.terminals.id();
+    const ttys = g.windows.tabs.terminals.tty();
+    const cwds = g.windows.tabs.terminals.workingDirectory();
+    const windows = wids.map((id, wi) => ({ id, tabs: (ids[wi] || []).map((tabIds, ti) => ({
+      panes: tabIds.map((tid, pi) => ({ id: tid, tty: ttys[wi][ti][pi], cwd: cwds[wi][ti][pi] || null })),
+    })) }));
+    return { layout: { windows } };
+  } catch (e) {
+    if (/doesn.t understand|-1708|Can.t get object/i.test(String(e))) return { error: 'this Ghostty has no scripting support (1.3 or newer needed)' };
+    return { error: automationError(e, 'Ghostty') };
   }
 }
 
@@ -982,6 +1038,7 @@ function readLayouts(procs, { only } = {}) {
   const res = {
     iterm: want('iterm') ? readItermLayout() : { error: 'not needed' },
     terminal: want('terminal') ? readTerminalLayout() : { error: 'not needed' },
+    ghostty: want('ghostty') ? readGhosttyLayout() : { error: 'not needed' },
     tmux: want('tmux') ? readTmuxLayout(procs) : { error: 'not needed' },
     screen: want('screen') && only ? readScreenLayout() : { error: 'not needed' },
   };
@@ -1117,9 +1174,27 @@ function callerTty() {
   return t && t !== '??' ? '/dev/' + t.replace(/^\/dev\//, '') : null;
 }
 
+function appVersion(bundleId) {
+  try {
+    const url = $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(bundleId);
+    if (url.isNil()) return null;
+    const v = $.NSBundle.bundleWithURL(url).infoDictionary.objectForKey('CFBundleShortVersionString');
+    return v.isNil() ? null : v.js;
+  } catch (e) { return null; }
+}
+
+// Apps from APP_TARGETS that can open tabs from outside on this Mac.
+let nativeAppsCache;
+function nativeApps() {
+  if (nativeAppsCache) return nativeAppsCache;
+  nativeAppsCache = new Set();
+  if (versionAtLeast(appVersion(GHOSTTY_BUNDLE_ID) || '0', '1.3')) nativeAppsCache.add('ghostty');
+  return nativeAppsCache;
+}
+
 function fallbackTarget() {
   return pickFallback({ override: env('CLAUDE_RESURRECT_TERMINAL'), callerTermProgram: env('TERM_PROGRAM'),
-    itermInstalled: appInstalled(ITERM_BUNDLE_ID) });
+    itermInstalled: appInstalled(ITERM_BUNDLE_ID), nativeApps: nativeApps() });
 }
 
 // Opens an app the restore needs and waits until it has reopened its own
@@ -1162,7 +1237,7 @@ function cmdRestore(opts) {
   const now = Date.now();
   const fallback = fallbackTarget();
   const planOpts = {
-    noReuse: !!opts.noReuse, into, fallback, match: opts.match || null, exclude: opts.exclude || null,
+    noReuse: !!opts.noReuse, into, fallback, nativeApps: nativeApps(), match: opts.match || null, exclude: opts.exclude || null,
     claudeCmd: claudeCmd(), dirExists, transcriptExists,
     callerGuid: sessionGuidFromEnv(env('ITERM_SESSION_ID')), callerTmuxPane: env('TMUX_PANE'),
     callerTty: callerTty(),
@@ -1318,6 +1393,36 @@ function runTerminal(a, state) {
   terminalNewWindow(t, a.command);
 }
 
+// ---- restore: Ghostty ------------------------------------------------------
+
+function findGhosttyTerminal(g, tty) {
+  for (const w of g.windows()) for (const t of w.tabs()) for (const term of t.terminals()) {
+    if (term.tty() === tty) return term;
+  }
+  return null;
+}
+
+function runGhostty(a, state) {
+  const g = Application(GHOSTTY_BUNDLE_ID);
+  if (a.kind === 'reuse') {
+    const term = findGhosttyTerminal(g, a.tty);
+    if (!term) throw new Error('tab disappeared');
+    g.inputText(a.command, { to: term }); // goes in as a paste, so Enter is sent apart
+    g.sendKey('enter', { to: term });
+    return;
+  }
+  const config = { initialWorkingDirectory: a.entry.cwd, initialInput: a.command + '\n' };
+  if (a.kind === 'new-window') {
+    state.groupWindows[a.group] = g.newWindow({ withConfiguration: config }).id();
+    return;
+  }
+  const wid = a.kind === 'tab' ? a.windowId : state.groupWindows[a.group];
+  if (wid == null) throw new Error('its window could not be created');
+  const win = g.windows().find(w => w.id() === wid);
+  if (!win) throw new Error('its window is gone');
+  g.newTab({ in: win, withConfiguration: config });
+}
+
 // ---- restore: tmux ---------------------------------------------------------
 
 function tmuxSend(socket, paneId, command) {
@@ -1363,7 +1468,7 @@ function executePlan(plan) {
     terminalNoTabs: false };
   const failures = [];
   const pause = Number(env('CLAUDE_RESURRECT_DELAY') || '0.4');
-  const run = { iterm: runIterm, terminal: runTerminal, tmux: runTmux, screen: runScreen };
+  const run = { iterm: runIterm, terminal: runTerminal, ghostty: runGhostty, tmux: runTmux, screen: runScreen };
   for (const a of plan.actions) {
     try {
       run[a.target](a, state);
@@ -1720,6 +1825,7 @@ function cmdStatus() {
   };
   lines.push(`iTerm2:          ${appLine('iterm', ITERM_BUNDLE_ID)}`);
   lines.push(`Terminal:        ${appLine('terminal', TERMINAL_BUNDLE_ID)}`);
+  lines.push(`Ghostty:         ${appLine('ghostty', GHOSTTY_BUNDLE_ID)}`);
   lines.push(`tmux:            ${!tmuxBin() ? 'not installed' : errors.tmux ? errors.tmux : `ok, ${count('tmux')} Claude session(s)`}`);
   lines.push(`screen:          ${!screenBin() ? 'not installed' : `ok, ${count('screen')} Claude session(s)`}`);
   const others = snap.entries.filter(e => termOf(e) === 'other');
@@ -1748,7 +1854,7 @@ Usage:
       -s, --snapshot N             Use snapshot #N from \`claude-resurrect list\`
       -m, --match TEXT             Only sessions whose name, folder or tmux session contains TEXT
       -x, --exclude TEXT           Leave out sessions whose name, folder or tmux session contains TEXT
-      --into APP                   Open every session in APP: iterm, terminal, tmux or screen
+      --into APP                   Open every session in APP: iterm, terminal, ghostty, tmux or screen
       --no-reuse                   Always open new tabs, never type into restored ones
   claude-resurrect list [--json]   Show saved snapshots and which one would be restored
   claude-resurrect save            Save the current tabs now
@@ -1762,8 +1868,8 @@ Usage:
   claude-resurrect completion SHELL  Print tab completion for zsh, bash or fish
   claude-resurrect version
 
-Terminals: iTerm2, Terminal.app, tmux and screen sessions come back where they were.
-Sessions from other terminals (Warp, Ghostty, VS Code, ...) are reopened in
+Terminals: iTerm2, Terminal.app, Ghostty, tmux and screen sessions come back where they were.
+Sessions from other terminals (Warp, VS Code, ...) are reopened in
 iTerm2 or Terminal.app (set CLAUDE_RESURRECT_TERMINAL=iterm or terminal).
 
 How it works: a background agent records which tab or pane runs which Claude
