@@ -1,6 +1,6 @@
 #!/usr/bin/osascript -l JavaScript
 // Claude Resurrect: bring Claude Code sessions back into their terminal tabs
-// after a reboot. Supports iTerm2, Terminal.app and tmux on macOS; sessions
+// after a reboot. Supports iTerm2, Terminal.app, tmux and GNU screen on macOS; sessions
 // from any other terminal are reopened in iTerm2 or Terminal.app.
 //
 // A background job records which tab or pane runs which Claude Code session.
@@ -20,11 +20,11 @@ const ITERM_BUNDLE_ID = 'com.googlecode.iterm2';
 const TERMINAL_BUNDLE_ID = 'com.apple.Terminal';
 // Where a session ran. 'other' is any terminal without a scripting interface
 // (Warp, Ghostty, VS Code, ...): those sessions are reopened in a fallback.
-const TERMINAL_ORDER = ['iterm', 'terminal', 'tmux', 'other'];
-const TERMINAL_LABEL = { iterm: 'iTerm2', terminal: 'Terminal', tmux: 'tmux', other: 'another terminal' };
-const RESTORE_TARGETS = ['iterm', 'terminal', 'tmux'];
+const TERMINAL_ORDER = ['iterm', 'terminal', 'tmux', 'screen', 'other'];
+const TERMINAL_LABEL = { iterm: 'iTerm2', terminal: 'Terminal', tmux: 'tmux', screen: 'screen', other: 'another terminal' };
+const RESTORE_TARGETS = ['iterm', 'terminal', 'tmux', 'screen'];
 const TARGET_ALIASES = { iterm: 'iterm', iterm2: 'iterm', 'iterm.app': 'iterm', terminal: 'terminal',
-  'terminal.app': 'terminal', apple_terminal: 'terminal', tmux: 'tmux' };
+  'terminal.app': 'terminal', apple_terminal: 'terminal', tmux: 'tmux', screen: 'screen' };
 const TERM_PROGRAM_NAMES = { 'iTerm.app': 'iTerm2', Apple_Terminal: 'Terminal', WarpTerminal: 'Warp',
   vscode: 'VS Code', ghostty: 'Ghostty', WezTerm: 'WezTerm', Hyper: 'Hyper', Tabby: 'Tabby', zed: 'Zed',
   rio: 'Rio', tmux: 'tmux', kitty: 'kitty', alacritty: 'Alacritty' };
@@ -32,7 +32,7 @@ const BUNDLE_NAMES = { 'com.mitchellh.ghostty': 'Ghostty', 'dev.warp.Warp-Stable
   'com.microsoft.VSCode': 'VS Code', 'com.todesktop.230313mzl4w4u92': 'Cursor', 'net.kovidgoyal.kitty': 'kitty',
   'org.alacritty': 'Alacritty', 'com.github.wez.wezterm': 'WezTerm', 'dev.zed.Zed': 'Zed',
   'com.exafunction.windsurf': 'Windsurf', 'co.zeit.hyper': 'Hyper' };
-const ENV_NAMES = ['ITERM_SESSION_ID', 'TERM_PROGRAM', 'TMUX', 'KITTY_WINDOW_ID', 'ALACRITTY_WINDOW_ID',
+const ENV_NAMES = ['ITERM_SESSION_ID', 'TERM_PROGRAM', 'TMUX', 'STY', 'WINDOW', 'KITTY_WINDOW_ID', 'ALACRITTY_WINDOW_ID',
   '__CFBundleIdentifier'];
 const TMUX_FORMAT = ['#{pane_tty}', '#{session_name}', '#{window_index}', '#{window_name}', '#{pane_index}',
   '#{pane_id}'].join('\t');
@@ -219,6 +219,13 @@ function buildSnapshot({ sessionFiles, procs, layout, layouts, nowMs, bootMs }) 
           key: 'iterm:' + guid, session: { id: guid } };
       }
     }
+    if (!loc && tty && proc.env && proc.env.STY) {
+      // GNU screen: the session (STY = "<pid>.<name>") and window number come from the environment.
+      const name = proc.env.STY.replace(/^\d+\./, '');
+      const win = Number(proc.env.WINDOW || 0);
+      loc = { terminal: 'screen', windowKey: name, tab: win, pane: 0, key: 'screen:' + proc.env.STY + ':' + win,
+        screen: { session: name, window: win } };
+    }
     if (!loc && tty) {
       // A terminal claude-resurrect cannot script: reopened in a fallback.
       loc = { terminal: 'other', windowKey: 0, tab: ttyNumber(tty), pane: 0, key: 'other:' + tty,
@@ -259,6 +266,8 @@ function buildSnapshot({ sessionFiles, procs, layout, layouts, nowMs, bootMs }) 
       e.pane = p.paneIndex;
       e.tmux = { socket: p.socket, session: p.session, windowIndex: p.windowIndex, windowName: p.windowName || null,
         paneIndex: p.paneIndex };
+    } else if (t === 'screen') {
+      e.screen = c.loc.screen;
     } else if (t === 'other') {
       e.app = c.loc.app || null;
     }
@@ -390,6 +399,7 @@ function entryMatches(entry, text) {
 // Name for a tmux session created for entries that did not run in tmux.
 function tmuxSessionFor(entry) {
   if (termOf(entry) === 'tmux' && entry.tmux) return entry.tmux.session;
+  if (termOf(entry) === 'screen' && entry.screen) return entry.screen.session;
   return 'claude-' + termOf(entry) + '-' + (entry.window + 1);
 }
 
@@ -450,6 +460,7 @@ function planRestore(snap, live, opts) {
       tmuxSessions.add(p.socket + '\u0000' + p.session);
     }
   }
+  const screenSessions = new Set(lay.screen ? lay.screen.sessions : []);
   const cwdOfTty = live.cwdOfTty || {};
 
   const groupOf = (e, target) => target + '|' + termOf(e) + '|' + e.window;
@@ -495,6 +506,15 @@ function planRestore(snap, live, opts) {
   for (const e of restorable) {
     if (actions.some(a => a.entry === e)) continue;
     const target = restoreTarget(e, opts);
+    if (target === 'screen') {
+      // screen has no way to find a window's terminal, so windows are never
+      // reused: a live session gets new windows, a missing one is created.
+      const session = tmuxSessionFor(e);
+      const kind = screenSessions.has(session) || createdSessions.has('screen\u0000' + session) ? 'screen-window' : 'screen-session';
+      createdSessions.add('screen\u0000' + session);
+      actions.push({ target, kind, entry: e, session });
+      continue;
+    }
     if (target === 'tmux') {
       const socket = termOf(e) === 'tmux' && e.tmux ? e.tmux.socket : (opts.tmuxSocket || null);
       const session = tmuxSessionFor(e);
@@ -618,6 +638,23 @@ function tmuxSocketArgs(socket, uid, tmpDir) {
   const name = socket.slice(slash + 1);
   if (dirs.includes(dir)) return name === 'default' ? [] : ['-L', name];
   return ['-S', socket];
+}
+
+// Parses `screen -ls`: the session names ("<pid>.<name>" lines).
+function parseScreenLs(text) {
+  const names = [];
+  for (const line of String(text).split('\n')) {
+    const m = line.match(/^\s+\d+\.(\S+)\s+\(/);
+    if (m) names.push(m[1]);
+  }
+  return names;
+}
+
+// argv that runs `command` in an interactive login shell and then keeps a
+// shell open in that tab, as if the command had been typed at its prompt.
+function shellWrap(command, shell) {
+  const sh = shell || '/bin/zsh';
+  return [sh, '-i', '-l', '-c', command + '; exec ' + shellQuote(sh) + ' -i -l'];
 }
 
 // Parses `ps -axo tty=,pid=,comm=`: the newest shell on each tty.
@@ -756,7 +793,8 @@ function readProcs(pids) {
   if (!pids.length) return {};
   const list = pids.join(',');
   const procs = parsePsLines(sh(`ps -p ${list} -o pid=,pgid=,tpgid=,etime=,tty=,args=`, { allowFail: true }));
-  // Terminal.app hides its processes' environment; this is empty for them.
+  // macOS hides the environment of Apple's own binaries (shells, perl); Claude
+  // Code is not one, so its variables are readable.
   const envs = parseEnvLines(sh(`ps -ww -E -p ${list} -o pid=,command=`, { allowFail: true }), ENV_NAMES);
   for (const pid of Object.keys(procs)) {
     procs[pid].env = envs[pid] || {};
@@ -861,22 +899,53 @@ let uidCache;
 function uid() { if (!uidCache) uidCache = sh('id -u').trim(); return uidCache; }
 function tmuxTmpDir() { return (env('TMUX_TMPDIR') || '/tmp').replace(/\/+$/, ''); }
 
-// Runs tmux with the user's locale and PATH (sh() forces the C locale, which
-// a tmux server started here would pass on to every pane).
-function tmux(socket, args, { allowFail = false } = {}) {
-  const bin = tmuxBin();
-  if (!bin) throw new Error('tmux not found (set CLAUDE_RESURRECT_TMUX to its path)');
+// Runs a program with the user's locale, PATH and shell. sh() forces the C
+// locale, which a tmux or screen server started here would pass on to every
+// window; TMUX and STY are dropped so nothing thinks it is nested.
+function runTool(argv, { allowFail = false } = {}) {
   const vars = ['PATH=' + shellQuote(env('PATH') || '/usr/bin:/bin:/usr/sbin:/sbin'),
-    'LANG=' + shellQuote(env('LANG') || 'en_US.UTF-8')];
-  if (env('SHELL')) vars.push('SHELL=' + shellQuote(env('SHELL')));
-  const cmd = 'env -u TMUX -u LC_ALL ' + vars.join(' ') + ' ' + shellQuote(bin) + ' ' +
-    tmuxSocketArgs(socket, uid(), tmuxTmpDir()).concat(args).map(shellQuote).join(' ');
+    'LANG=' + shellQuote(env('LANG') || 'en_US.UTF-8'), 'SHELL=' + shellQuote(userShell())];
+  const cmd = 'env -u TMUX -u STY -u LC_ALL ' + vars.join(' ') + ' ' + argv.map(shellQuote).join(' ');
   try {
     return app.doShellScript(cmd, { alteringLineEndings: false });
   } catch (e) {
     if (allowFail) return null;
     throw e;
   }
+}
+
+function userShell() {
+  return env('SHELL') || sh('dscl . -read ~ UserShell', { allowFail: true }).replace(/^.*:\s*/, '').trim() || '/bin/zsh';
+}
+
+function tmux(socket, args, opts) {
+  const bin = tmuxBin();
+  if (!bin) throw new Error('tmux not found (set CLAUDE_RESURRECT_TMUX to its path)');
+  return runTool([bin].concat(tmuxSocketArgs(socket, uid(), tmuxTmpDir()), args), opts);
+}
+
+// ---- GNU screen ------------------------------------------------------------
+
+let screenBinCache;
+function screenBin() {
+  if (screenBinCache === undefined) {
+    screenBinCache = [env('CLAUDE_RESURRECT_SCREEN'), '/opt/homebrew/bin/screen', '/usr/local/bin/screen', '/usr/bin/screen']
+      .find(p => p && fileExists(p)) || null;
+  }
+  return screenBinCache;
+}
+
+function screen(args, opts) {
+  if (!screenBin()) throw new Error('screen not found (set CLAUDE_RESURRECT_SCREEN to its path)');
+  return runTool([screenBin()].concat(args), opts);
+}
+
+// Only the session names are needed (to add windows to a live session).
+function readScreenLayout() {
+  if (!screenBin()) return { error: 'screen is not installed' };
+  const text = screen(['-ls'], { allowFail: true }); // exits non-zero even when it lists sessions
+  const listed = text != null ? text : sh(shellQuote(screenBin()) + ' -ls; true', { allowFail: true });
+  return { layout: { sessions: parseScreenLs(listed) } };
 }
 
 // Every tmux server socket of this user: the ones in tmux's folder, plus any a
@@ -914,11 +983,12 @@ function readLayouts(procs, { only } = {}) {
     iterm: want('iterm') ? readItermLayout() : { error: 'not needed' },
     terminal: want('terminal') ? readTerminalLayout() : { error: 'not needed' },
     tmux: want('tmux') ? readTmuxLayout(procs) : { error: 'not needed' },
+    screen: want('screen') && only ? readScreenLayout() : { error: 'not needed' },
   };
-  return {
-    layouts: { iterm: res.iterm.layout || null, terminal: res.terminal.layout || null, tmux: res.tmux.layout || null },
-    errors: { iterm: res.iterm.error || null, terminal: res.terminal.error || null, tmux: res.tmux.error || null },
-  };
+  const layouts = {};
+  const errors = {};
+  for (const k of Object.keys(res)) { layouts[k] = res[k].layout || null; errors[k] = res[k].error || null; }
+  return { layouts, errors };
 }
 
 function bootMs() { return bootTimeFromSysctl(sh('sysctl -n kern.boottime', { allowFail: true })); }
@@ -1003,6 +1073,9 @@ function describeEntry(e) {
     const x = e.tmux || {};
     where = `tmux ${x.session != null ? x.session : '?'}, window ${x.windowIndex != null ? x.windowIndex : e.tab}` +
       (x.paneIndex ? `, pane ${x.paneIndex}` : '');
+  } else if (t === 'screen') {
+    const x = e.screen || {};
+    where = `screen ${x.session != null ? x.session : '?'}, window ${x.window != null ? x.window : e.tab}`;
   } else if (t === 'other') {
     where = e.app || 'another terminal';
   } else {
@@ -1020,6 +1093,8 @@ function describeAction(a) {
     case 'tmux-session': return `new tmux session "${a.session}"`;
     case 'tmux-window': return `new window in tmux session "${a.session}"`;
     case 'tmux-split': return `new pane in tmux session "${a.session}"`;
+    case 'screen-session': return `new screen session "${a.session}"`;
+    case 'screen-window': return `new window in screen session "${a.session}"`;
   }
   return a.kind;
 }
@@ -1103,6 +1178,7 @@ function cmdRestore(opts) {
     else launchAndSettle(t);
   }
   if (targets.has('tmux') && !tmuxBin()) { err('Cannot restore: tmux is not installed (or set CLAUDE_RESURRECT_TMUX).'); return 1; }
+  if (targets.has('screen') && !screenBin()) { err('Cannot restore: screen is not installed (or set CLAUDE_RESURRECT_SCREEN).'); return 1; }
 
   const { layouts, errors } = readLayouts(live.procs, { only: targets });
   for (const t of targets) {
@@ -1267,11 +1343,27 @@ function runTmux(a, state) {
   tmuxSend(a.socket, pane, a.command);
 }
 
+// ---- restore: screen -------------------------------------------------------
+
+// screen starts each window's program itself, so the restore command runs in
+// an interactive login shell that stays open after Claude exits.
+function runScreen(a, state) {
+  const title = (a.entry.name || 'claude').slice(0, 40);
+  const prog = shellWrap(a.command, userShell());
+  if (a.kind === 'screen-session') {
+    screen(['-dmS', a.session, '-t', title].concat(prog));
+    state.screenCreated.add(a.session);
+  } else {
+    screen(['-S', a.session, '-X', 'screen', '-t', title].concat(prog));
+  }
+}
+
 function executePlan(plan) {
-  const state = { groupWindows: {}, tmuxWindows: {}, tmuxCreated: new Set(), notes: new Set(), terminalNoTabs: false };
+  const state = { groupWindows: {}, tmuxWindows: {}, tmuxCreated: new Set(), screenCreated: new Set(), notes: new Set(),
+    terminalNoTabs: false };
   const failures = [];
   const pause = Number(env('CLAUDE_RESURRECT_DELAY') || '0.4');
-  const run = { iterm: runIterm, terminal: runTerminal, tmux: runTmux };
+  const run = { iterm: runIterm, terminal: runTerminal, tmux: runTmux, screen: runScreen };
   for (const a of plan.actions) {
     try {
       run[a.target](a, state);
@@ -1279,6 +1371,10 @@ function executePlan(plan) {
       failures.push({ action: a, error: String(e) });
     }
     if (pause > 0) delay(pause);
+  }
+  if (state.screenCreated.size) {
+    state.notes.add('screen sessions were recreated in the background. Attach with: ' +
+      [...state.screenCreated].map(n => 'screen -r ' + shellQuote(n)).join('  or  '));
   }
   if (state.tmuxCreated.size) {
     const names = [...state.tmuxCreated].map(k => {
@@ -1625,6 +1721,7 @@ function cmdStatus() {
   lines.push(`iTerm2:          ${appLine('iterm', ITERM_BUNDLE_ID)}`);
   lines.push(`Terminal:        ${appLine('terminal', TERMINAL_BUNDLE_ID)}`);
   lines.push(`tmux:            ${!tmuxBin() ? 'not installed' : errors.tmux ? errors.tmux : `ok, ${count('tmux')} Claude session(s)`}`);
+  lines.push(`screen:          ${!screenBin() ? 'not installed' : `ok, ${count('screen')} Claude session(s)`}`);
   const others = snap.entries.filter(e => termOf(e) === 'other');
   const otherApps = [...new Set(others.map(e => e.app || 'unknown'))].join(', ');
   lines.push(`Other terminals: ${others.length} Claude session(s)${others.length ? ' (' + otherApps + ')' : ''}; ` +
@@ -1651,7 +1748,7 @@ Usage:
       -s, --snapshot N             Use snapshot #N from \`claude-resurrect list\`
       -m, --match TEXT             Only sessions whose name, folder or tmux session contains TEXT
       -x, --exclude TEXT           Leave out sessions whose name, folder or tmux session contains TEXT
-      --into APP                   Open every session in APP: iterm, terminal or tmux
+      --into APP                   Open every session in APP: iterm, terminal, tmux or screen
       --no-reuse                   Always open new tabs, never type into restored ones
   claude-resurrect list [--json]   Show saved snapshots and which one would be restored
   claude-resurrect save            Save the current tabs now
@@ -1665,7 +1762,7 @@ Usage:
   claude-resurrect completion SHELL  Print tab completion for zsh, bash or fish
   claude-resurrect version
 
-Terminals: iTerm2, Terminal.app and tmux sessions come back where they were.
+Terminals: iTerm2, Terminal.app, tmux and screen sessions come back where they were.
 Sessions from other terminals (Warp, Ghostty, VS Code, ...) are reopened in
 iTerm2 or Terminal.app (set CLAUDE_RESURRECT_TERMINAL=iterm or terminal).
 

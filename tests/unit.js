@@ -10,7 +10,7 @@ function loadLib(path) {
     'isSameProcess', 'buildSnapshot', 'snapshotSignature', 'decideSave', 'selectSnapshot', 'historyToPrune',
     'buildCommand', 'planRestore', 'parsePsLines', 'parseEnvLines', 'idleTtysFromPs', 'bootTimeFromSysctl',
     'historyFileName', 'parseArgs', 'termOf', 'normalizeTarget', 'appLabelFromEnv', 'restoreTarget', 'pickFallback',
-    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript'];
+    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript', 'parseScreenLs', 'shellWrap'];
   // eslint-disable-next-line no-eval
   return eval(src + '\n;({' + names.join(',') + '})');
 }
@@ -452,6 +452,33 @@ function run(argv) {
     for (const sh of ['zsh', 'bash', 'fish']) ok(/install-hook/.test(L.completionScript(sh)) && /into/.test(L.completionScript(sh)), sh);
     eq(L.completionScript('tcsh'), null);
   });
+
+  // ---- GNU screen ----
+  const scr = L.buildSnapshot({
+    sessionFiles: [file(80, 'S-S1', '/w/s1'), file(81, 'S-S2', '/w/s2'), file(82, 'S-S3', '/w/s3')],
+    procs: {
+      80: proc(80, 'ttys060', 'claude', { env: { STY: '4242.work', WINDOW: '0' } }),
+      81: proc(81, 'ttys061', 'claude', { env: { STY: '4242.work', WINDOW: '3' } }),
+      82: proc(82, 'ttys062', 'claude', { env: { STY: '777.ttys004.host', WINDOW: '1' } }),
+    },
+    layouts: {}, nowMs: NOW,
+  });
+  test('screen: sessions found by STY and WINDOW', () => eq(scr.entries.map(e => [e.sessionId, e.terminal, e.screen.session, e.screen.window, e.window, e.tab]),
+    [['S-S3', 'screen', 'ttys004.host', 1, 0, 0], ['S-S1', 'screen', 'work', 0, 1, 0], ['S-S2', 'screen', 'work', 3, 1, 1]]));
+  test('screen: plan creates the session once, then windows; live sessions get windows', () => {
+    const p = L.planRestore(scr, { sessionIds: new Set(), idleTtys: new Set(), layouts: { screen: { sessions: ['work'] } } }, base);
+    eq(p.actions.map(a => [a.entry.sessionId, a.target, a.kind, a.session]), [
+      ['S-S3', 'screen', 'screen-session', 'ttys004.host'], ['S-S1', 'screen', 'screen-window', 'work'], ['S-S2', 'screen', 'screen-window', 'work']]);
+  });
+  test('screen: --into screen names sessions after the source', () => {
+    const p = L.planRestore({ entries: [entry(0, 0, 'S-A', 'G-A')] }, { sessionIds: new Set(), idleTtys: new Set(), layouts: {} },
+      Object.assign({ into: 'screen' }, base));
+    eq([p.actions[0].kind, p.actions[0].session], ['screen-session', 'claude-iterm-1']);
+  });
+  test('parseScreenLs', () => eq(L.parseScreenLs('There are screens on:\n\t4242.work\t(Detached)\n\t777.ttys004.host\t(Attached)\n2 Sockets in /tmp/uscreens/S-a.\n'),
+    ['work', 'ttys004.host']));
+  test('shellWrap keeps a shell open afterwards', () => eq(L.shellWrap('cd /w && claude', '/bin/zsh'),
+    ['/bin/zsh', '-i', '-l', '-c', 'cd /w && claude; exec /bin/zsh -i -l']));
 
   // ---- reminder hook ----
   test('hookSnippet is delimited and calls remind --ask', () => {
