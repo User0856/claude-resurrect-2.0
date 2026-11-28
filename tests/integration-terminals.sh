@@ -65,12 +65,15 @@ tty_of_session() { # tty_of_session <session id>: tty of the live fake running i
 terminal_ttys() { jxa "Application('com.apple.Terminal').windows.tabs.tty().flat().join(' ')"; }
 
 TERM_BEFORE=""
+TERM_WAS_RUNNING=0
+pgrep -xq Terminal && TERM_WAS_RUNNING=1
 cleanup() {
   kill_fakes >/dev/null 2>&1 || true
   tm kill-server >/dev/null 2>&1 || true
   # Close only the Terminal windows this test opened.
   jxa "const t = Application('com.apple.Terminal'); const before = '$TERM_BEFORE'.split(' ').filter(Boolean).map(Number);
        t.windows().filter(w => !before.includes(w.id())).forEach(w => { try { w.close() } catch (e) {} })" >/dev/null 2>&1 || true
+  [ "$TERM_WAS_RUNNING" = 1 ] || jxa "delay(1); Application('com.apple.Terminal').quit()" >/dev/null 2>&1 || true
   rm -rf "$T"
 }
 trap cleanup EXIT
