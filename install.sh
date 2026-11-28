@@ -1,0 +1,63 @@
+#!/bin/bash
+# Installs claude-resurrect and starts its autosave agent.
+#
+#   curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect/main/install.sh | bash
+#
+# or, from a clone of the repository:  ./install.sh
+#
+# Options (environment variables):
+#   PREFIX=~/.local                      install to $PREFIX/bin
+#   CLAUDE_RESURRECT_INTERVAL=30         seconds between autosaves
+set -euo pipefail
+
+REPO="${CLAUDE_RESURRECT_REPO:-User0856/claude-resurrect}"
+REF="${CLAUDE_RESURRECT_REF:-main}"
+PREFIX="${PREFIX:-$HOME/.local}"
+BIN_DIR="$PREFIX/bin"
+TARGET="$BIN_DIR/claude-resurrect"
+INTERVAL="${CLAUDE_RESURRECT_INTERVAL:-30}"
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'claude-resurrect install: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = "Darwin" ] || die "this tool is for macOS (iTerm2) only."
+if ! osascript -e 'id of application "iTerm2"' >/dev/null 2>&1; then
+  say "Warning: iTerm2 was not found. claude-resurrect only works with iTerm2."
+fi
+
+mkdir -p "$BIN_DIR"
+SRC_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+TMP="$(mktemp -t claude-resurrect)"
+trap 'rm -f "$TMP"' EXIT
+if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/bin/claude-resurrect" ]; then
+  cp "$SRC_DIR/bin/claude-resurrect" "$TMP"
+  say "Installing from $SRC_DIR"
+else
+  URL="https://raw.githubusercontent.com/$REPO/$REF/bin/claude-resurrect"
+  say "Downloading $URL"
+  curl -fsSL "$URL" -o "$TMP" || die "download failed."
+fi
+head -1 "$TMP" | grep -q 'osascript -l JavaScript' || die "the downloaded file does not look like claude-resurrect."
+install -m 755 "$TMP" "$TARGET"
+say "Installed $TARGET ($("$TARGET" version))"
+
+CLAUDE_RESURRECT_SELF="$TARGET" "$TARGET" install-agent --interval "$INTERVAL"
+
+say ""
+say "Saving your current tabs now:"
+"$TARGET" save || say "(The first save failed; the agent will keep trying. Check: claude-resurrect status)"
+
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) say ""
+     say "Note: $BIN_DIR is not on your PATH. Add this to your shell profile:"
+     say "  export PATH=\"$BIN_DIR:\$PATH\"" ;;
+esac
+
+say ""
+say "Done. After a reboot, open iTerm2 and run:  claude-resurrect"
+say "Preview first with:                           claude-resurrect --dry-run"

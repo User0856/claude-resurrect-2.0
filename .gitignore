@@ -1,0 +1,4 @@
+.DS_Store
+*.log
+.e2e-tmp/
+assets/*-preview.png

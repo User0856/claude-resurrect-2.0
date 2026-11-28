@@ -1,0 +1,915 @@
+#!/usr/bin/osascript -l JavaScript
+// Claude Resurrect: bring Claude Code sessions back into their terminal tabs
+// after a reboot. This release supports iTerm2 on macOS.
+//
+// A background job records which iTerm2 tab runs which Claude Code session.
+// After a reboot, `claude-resurrect` reopens every session in its tab with
+// `claude --resume <id>`, in the directory it was started from.
+//
+// Written in JavaScript for Automation (JXA) so it needs nothing beyond macOS.
+// https://github.com/User0856/claude-resurrect  (MIT License)
+
+ObjC.import('Foundation');
+ObjC.import('stdlib');
+
+const VERSION = '2.0.0';
+const ITERM_BUNDLE_ID = 'com.googlecode.iterm2';
+const AGENT_LABEL = 'io.github.claude-resurrect.autosave';
+const HISTORY_LIMIT = 50;
+const DEFAULT_INTERVAL = 30;
+const PENDING_MAX_AGE_MS = 5 * 60 * 1000;
+// Process start vs. the session file's startedAt: anything closer than this is
+// the same process. Together with the boot-time check, guards against PIDs that
+// were reused after a reboot.
+const SAME_PROCESS_TOLERANCE_SEC = 120;
+const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'tcsh', 'csh', 'ksh', 'dash',
+  'login', 'nu', 'xonsh', 'elvish', 'pwsh']);
+
+// Flags worth carrying over to the resumed session. Everything else (an initial
+// prompt, --resume/--continue, --session-id, print mode, ...) is dropped.
+const KEEP_FLAGS = new Set(['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions',
+  '--chrome', '--no-chrome', '--ide', '--verbose']);
+const KEEP_FLAGS_WITH_VALUE = new Set(['--model', '--permission-mode', '--agent', '--settings',
+  '--fallback-model']);
+const KEEP_FLAGS_WITH_PATHS = new Set(['--add-dir']);
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested in tests/unit.js)
+// ---------------------------------------------------------------------------
+
+function shellQuote(value) {
+  const s = String(value);
+  if (s !== '' && /^[A-Za-z0-9_\/.,:@%+=-]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+// ps etime: [[dd-]hh:]mm:ss
+function parseEtime(text) {
+  const m = String(text).trim().match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+  if (!m) return null;
+  return (Number(m[1] || 0) * 86400) + (Number(m[2] || 0) * 3600) + (Number(m[3]) * 60) + Number(m[4]);
+}
+
+// Keeps the allow-listed flags from a `ps -o args=` string. ps loses quoting,
+// so tokens are whitespace separated; values with spaces cannot survive.
+function filterArgs(argsText) {
+  const tokens = String(argsText || '').trim().split(/\s+/).filter(Boolean);
+  const kept = [];
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const eq = tok.indexOf('=');
+    const name = tok.startsWith('--') && eq > 0 ? tok.slice(0, eq) : tok;
+    if (KEEP_FLAGS.has(tok)) {
+      kept.push(tok);
+    } else if (KEEP_FLAGS_WITH_VALUE.has(name) && name !== tok && /^[{\[]/.test(tok.slice(eq + 1))) {
+      // inline JSON (e.g. --settings={...}) cannot survive ps's lost quoting
+      continue;
+    } else if (KEEP_FLAGS_WITH_VALUE.has(name)) {
+      if (name !== tok) {
+        kept.push(tok);
+      } else if (i + 1 < tokens.length && !/^[-{\[]/.test(tokens[i + 1])) {
+        kept.push(tok, tokens[i + 1]);
+        i++;
+      }
+    } else if (KEEP_FLAGS_WITH_PATHS.has(name)) {
+      const paths = [];
+      if (name !== tok) paths.push(tok.slice(eq + 1));
+      while (i + 1 < tokens.length && /^[\/~.]/.test(tokens[i + 1])) paths.push(tokens[++i]);
+      if (paths.length) kept.push(name, ...paths);
+    }
+  }
+  return kept;
+}
+
+function sessionGuidFromEnv(itermSessionId) {
+  // ITERM_SESSION_ID looks like "w0t1p0:9F1C2A7E-3B4D-4E5F-8A6B-1C2D3E4F5A6B"
+  if (!itermSessionId) return null;
+  const parts = String(itermSessionId).split(':');
+  return parts.length > 1 ? parts.slice(1).join(':') : null;
+}
+
+function positionFromEnv(itermSessionId) {
+  const m = String(itermSessionId || '').match(/^w(\d+)t(\d+)p(\d+):/);
+  return m ? { window: Number(m[1]), tab: Number(m[2]), pane: Number(m[3]) } : null;
+}
+
+function isSameProcess(sessionData, proc, nowMs, bootMs) {
+  if (!proc) return false;
+  if (typeof sessionData.startedAt !== 'number' || proc.etime == null) return true;
+  if (bootMs != null && sessionData.startedAt < bootMs) return false; // written before this boot
+  const procStartMs = nowMs - proc.etime * 1000;
+  return Math.abs(procStartMs - sessionData.startedAt) <= SAME_PROCESS_TOLERANCE_SEC * 1000;
+}
+
+// Session files whose process is still the one that wrote them.
+function liveSessionFiles(sessionFiles, procs, nowMs, bootMs) {
+  return sessionFiles.filter(f => isSameProcess(f.data, procs[f.pid], nowMs, bootMs));
+}
+
+// Turns raw observations into a snapshot.
+//   sessionFiles: [{pid, data}]  from <config>/sessions/<pid>.json
+//   procs:        {pid: {pid, pgid, tpgid, tty, etime, args, itermSessionId}}
+//   layout:       {windows: [{id, tabs: [{sessions: [{id, tty, name, profile}]}]}]} or null
+function buildSnapshot({ sessionFiles, procs, layout, nowMs, bootMs }) {
+  const live = liveSessionFiles(sessionFiles, procs, nowMs, bootMs)
+    .filter(f => f.data.kind === undefined || f.data.kind === 'interactive')
+    .filter(f => f.data.sessionId && f.data.cwd);
+
+  // Index the live iTerm2 layout by tty and by session GUID.
+  const byTty = {};
+  const byGuid = {};
+  const windows = layout ? layout.windows.slice().sort((a, b) => Number(a.id) - Number(b.id)) : [];
+  windows.forEach((w, wi) => w.tabs.forEach((t, ti) => t.sessions.forEach((s, pi) => {
+    const loc = { windowOrder: wi, windowId: w.id, tab: ti, pane: pi, session: s };
+    if (s.tty) byTty[s.tty] = loc;
+    byGuid[s.id] = loc;
+  })));
+
+  // Attach each live Claude process to an iTerm2 session.
+  const claimed = {}; // iTerm session GUID -> candidate
+  for (const f of live) {
+    const proc = procs[f.pid];
+    const tty = proc.tty && proc.tty !== '??' ? '/dev/' + proc.tty.replace(/^\/dev\//, '') : null;
+    const guid = sessionGuidFromEnv(proc.itermSessionId);
+    let loc = null;
+    if (layout) {
+      // ITERM_SESSION_ID is inherited (tmux, IDE terminals launched from iTerm2),
+      // so trust it only when the process has no terminal of its own.
+      loc = tty ? (byTty[tty] || null) : ((guid && byGuid[guid]) || null);
+    } else if (guid) {
+      const pos = positionFromEnv(proc.itermSessionId);
+      if (pos) loc = { windowOrder: pos.window, windowId: null, tab: pos.tab, pane: pos.pane, session: { id: guid } };
+    }
+    if (!loc) continue; // not running inside iTerm2
+    const foreground = proc.pgid != null && proc.pgid === proc.tpgid;
+    const cand = { file: f, proc, loc, foreground };
+    const prev = claimed[loc.session.id];
+    // Several Claude processes in one tab: prefer the foreground one, then the newest.
+    if (!prev || (cand.foreground && !prev.foreground) ||
+        (cand.foreground === prev.foreground && (cand.proc.etime || 0) < (prev.proc.etime || 0))) {
+      claimed[loc.session.id] = cand;
+    }
+  }
+
+  const cands = Object.values(claimed).sort((a, b) =>
+    (a.loc.windowOrder - b.loc.windowOrder) || (a.loc.tab - b.loc.tab) || (a.loc.pane - b.loc.pane));
+
+  // Dense numbering: only windows/tabs holding Claude sessions count, so opening
+  // an unrelated tab or window does not change the snapshot.
+  const windowIndex = {};
+  const tabIndex = {};
+  const entries = cands.map(c => {
+    const wKey = String(c.loc.windowOrder);
+    if (!(wKey in windowIndex)) windowIndex[wKey] = Object.keys(windowIndex).length;
+    const tKey = wKey + ':' + c.loc.tab;
+    if (!(tKey in tabIndex)) {
+      tabIndex[tKey] = Object.keys(tabIndex).filter(k => k.split(':')[0] === wKey).length;
+    }
+    const d = c.file.data;
+    return {
+      window: windowIndex[wKey],
+      tab: tabIndex[tKey],
+      pane: c.loc.pane,
+      itermSessionId: c.loc.session.id,
+      itermWindowId: c.loc.windowId,
+      profile: c.loc.session.profile || null,
+      title: c.loc.session.name || null,
+      sessionId: d.sessionId,
+      name: d.name || null,
+      cwd: d.cwd,
+      args: filterArgs(c.proc.args),
+      pid: c.file.pid,
+      claudeVersion: d.version || null,
+    };
+  });
+
+  const iso = new Date(nowMs).toISOString();
+  return {
+    format: 1,
+    tool: 'claude-resurrect ' + VERSION,
+    savedAt: iso,
+    lastSeenAt: iso,
+    layoutSource: layout ? 'iterm' : 'environment',
+    entries,
+  };
+}
+
+function snapshotSignature(snap) {
+  return JSON.stringify((snap.entries || []).map(e =>
+    [e.window, e.tab, e.pane, e.sessionId, e.cwd, (e.args || []).join(' ')]));
+}
+
+// Decides what a save does.
+//   mode 'manual': commit right away.
+//   mode 'auto':   a changed state must be seen twice in a row before it is
+//                  committed, so a half-closed state caught during shutdown
+//                  never becomes the snapshot that gets restored.
+// A pending state from before this boot, or older than PENDING_MAX_AGE_MS, is
+// ignored (the check that would have confirmed it never ran).
+// Returns {action: 'skip-empty' | 'touch' | 'commit' | 'pending', snapshot}
+function decideSave({ newest, pending, snap, mode, nowMs, bootMs }) {
+  if (!snap.entries.length) return { action: 'skip-empty' };
+  const sig = snapshotSignature(snap);
+  if (newest && snapshotSignature(newest) === sig) {
+    // Only confirm the time: the saved entries may hold detail (profile, title)
+    // that this observation lacks.
+    return { action: 'touch', snapshot: Object.assign({}, newest, { lastSeenAt: snap.lastSeenAt }) };
+  }
+  if (pending && nowMs != null) {
+    const t = Date.parse(pending.savedAt);
+    if (!(t <= nowMs && nowMs - t <= PENDING_MAX_AGE_MS) || (bootMs != null && t < bootMs)) pending = null;
+  }
+  if (mode === 'manual') return { action: 'commit', snapshot: snap };
+  if (pending && snapshotSignature(pending) === sig) {
+    return { action: 'commit', snapshot: Object.assign({}, snap, { savedAt: pending.savedAt }) };
+  }
+  return { action: 'pending', snapshot: snap };
+}
+
+// history: snapshots sorted oldest first. Returns {index, reason} or null.
+// Default rule:
+//   1. If the newest snapshot was confirmed during this boot and some of its
+//      sessions have stopped since (iTerm2 crashed or was quit), use it.
+//   2. Otherwise use the newest snapshot taken before this boot: what was open
+//      when the Mac went down. Sessions started after the boot are still
+//      running, and ones already restored are skipped, so this is also right
+//      when retrying a restore that partly failed.
+//   3. Otherwise the newest snapshot.
+function selectSnapshot(history, { bootMs, liveSessionIds, latest, index }) {
+  if (!history.length) return null;
+  if (index != null) {
+    return index >= 1 && index <= history.length ? { index: index - 1, reason: 'chosen with --snapshot' } : null;
+  }
+  const newest = history.length - 1;
+  if (latest) return { index: newest, reason: 'newest snapshot (--latest)' };
+  if (bootMs == null) return { index: newest, reason: 'newest snapshot' };
+  const n = history[newest];
+  const confirmedThisBoot = Date.parse(n.lastSeenAt || n.savedAt) >= bootMs;
+  const live = liveSessionIds || new Set();
+  if (confirmedThisBoot && n.entries.some(e => !live.has(e.sessionId))) {
+    return { index: newest, reason: 'newest snapshot; some of its sessions have stopped' };
+  }
+  for (let i = newest; i >= 0; i--) {
+    if (Date.parse(history[i].savedAt) < bootMs) {
+      return { index: i, reason: 'last snapshot before this boot' };
+    }
+  }
+  return { index: newest, reason: 'newest snapshot' };
+}
+
+// names: history file names sorted oldest first (each starts with its savedAt).
+// Keeps the newest HISTORY_LIMIT, plus the newest one from before the boot.
+function historyToPrune(names, savedAtMs, bootMs, limit) {
+  const keep = new Set(names.slice(-limit));
+  for (let i = names.length - 1; i >= 0; i--) {
+    if (bootMs != null && savedAtMs[i] < bootMs) { keep.add(names[i]); break; }
+  }
+  return names.filter(n => !keep.has(n));
+}
+
+function buildCommand(entry, claudeCmd, transcriptExists) {
+  const parts = [claudeCmd];
+  if (transcriptExists) parts.push('--resume', shellQuote(entry.sessionId));
+  for (const a of entry.args || []) parts.push(shellQuote(a));
+  return 'cd -- ' + shellQuote(entry.cwd) + ' && ' + parts.join(' ');
+}
+
+// Works out what restoring a snapshot would do, without touching anything.
+//   live:  {sessionIds: Set, layout (same shape as buildSnapshot), idleTtys: Set}
+//   opts:  {noReuse, claudeCmd, dirExists(path), transcriptExists(entry), callerGuid}
+// Returns {skipped: [{entry, reason}], actions: [{kind, entry, command, ...}]}
+//   kind 'reuse':      type into existing iTerm session `itermSessionId`
+//   kind 'tab':        new tab in live window `windowId`
+//   kind 'new-window': new window (first entry of saved window `group`)
+//   kind 'group-tab':  new tab in the window created for saved window `group`
+function planRestore(snap, live, opts) {
+  const skipped = [];
+  const restorable = [];
+  const seen = new Set();
+  const entries = (snap.entries || []).slice().sort((a, b) =>
+    (a.window - b.window) || (a.tab - b.tab) || (a.pane - b.pane));
+  for (const e of entries) {
+    if (seen.has(e.sessionId)) { skipped.push({ entry: e, reason: 'duplicate in snapshot' }); continue; }
+    seen.add(e.sessionId);
+    if (live.sessionIds.has(e.sessionId)) { skipped.push({ entry: e, reason: 'already running' }); continue; }
+    if (opts.dirExists && !opts.dirExists(e.cwd)) { skipped.push({ entry: e, reason: 'directory no longer exists' }); continue; }
+    restorable.push(e);
+  }
+
+  const liveByGuid = {};
+  if (live.layout) {
+    for (const w of live.layout.windows) for (const t of w.tabs) for (const s of t.sessions) {
+      liveByGuid[s.id] = { windowId: w.id, session: s };
+    }
+  }
+
+  const reused = new Set();
+  const windowForGroup = {}; // saved window index -> live window id
+  const actions = [];
+  for (const e of restorable) {
+    if (opts.noReuse) break;
+    const hit = liveByGuid[e.itermSessionId];
+    if (hit && hit.session.tty && live.idleTtys.has(hit.session.tty) && !reused.has(e.itermSessionId)) {
+      reused.add(e.itermSessionId);
+      if (!(e.window in windowForGroup)) windowForGroup[e.window] = hit.windowId;
+      actions.push({ kind: 'reuse', entry: e, itermSessionId: e.itermSessionId });
+    }
+  }
+  const createdGroups = new Set();
+  for (const e of restorable) {
+    if (actions.some(a => a.entry === e)) continue;
+    if (e.window in windowForGroup) {
+      actions.push({ kind: 'tab', entry: e, windowId: windowForGroup[e.window] });
+    } else if (!createdGroups.has(e.window)) {
+      createdGroups.add(e.window);
+      actions.push({ kind: 'new-window', entry: e, group: e.window });
+    } else {
+      actions.push({ kind: 'group-tab', entry: e, group: e.window });
+    }
+  }
+  for (const a of actions) {
+    a.resume = opts.transcriptExists ? !!opts.transcriptExists(a.entry) : true;
+    a.command = buildCommand(a.entry, opts.claudeCmd || 'claude', a.resume);
+  }
+  // A reused tab that is the caller's own tab runs its command only after this
+  // process exits, so keep it last.
+  if (opts.callerGuid) {
+    const own = actions.findIndex(a => a.kind === 'reuse' && a.itermSessionId === opts.callerGuid);
+    if (own >= 0) actions.push(actions.splice(own, 1)[0]);
+  }
+  return { skipped, actions };
+}
+
+// Strict command-line parsing: a mistyped option is an error, never ignored
+// (a typo in --dry-run must not turn into a real restore).
+//   spec: {flags: {'--dry-run': 'dryRun', '-n': 'dryRun'}, values: {'--snapshot': 'snapshot'}}
+// Returns {opts} or {error}.
+function parseArgs(argv, spec) {
+  const flags = spec.flags || {};
+  const values = spec.values || {};
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const eq = a.startsWith('--') ? a.indexOf('=') : -1;
+    const name = eq > 0 ? a.slice(0, eq) : a;
+    if (name in values) {
+      const v = eq > 0 ? a.slice(eq + 1) : argv[++i];
+      if (v === undefined || v === '' || (eq < 0 && v.startsWith('-'))) return { error: `${name} needs a value` };
+      opts[values[name]] = v;
+    } else if (eq < 0 && a in flags) {
+      opts[flags[a]] = true;
+    } else {
+      return { error: `unknown option: ${a}` };
+    }
+  }
+  return { opts };
+}
+
+// Parses `ps -axo pid=,pgid=,tpgid=,etime=,tty=,args=` style lines.
+function parsePsLines(text) {
+  const procs = {};
+  for (const line of String(text).split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*?)\s*$/);
+    if (!m) continue;
+    procs[m[1]] = { pid: Number(m[1]), pgid: Number(m[2]), tpgid: Number(m[3]),
+      etime: parseEtime(m[4]), tty: m[5], args: m[6] };
+  }
+  return procs;
+}
+
+// Parses `ps -E -o pid=,command=` lines for ITERM_SESSION_ID.
+function parseEnvLines(text) {
+  const out = {};
+  for (const line of String(text).split('\n')) {
+    const m = line.match(/^\s*(\d+)\s/);
+    if (!m) continue;
+    const env = line.match(/(?:^|\s)ITERM_SESSION_ID=(\S+)/);
+    if (env) out[m[1]] = env[1];
+  }
+  return out;
+}
+
+// Parses `ps -axo tty=,pid=,comm=`; a tty is idle when it only holds shells
+// (and, optionally, this very process).
+function idleTtysFromPs(text, selfPid) {
+  const busy = new Set();
+  const seen = new Set();
+  for (const line of String(text).split('\n')) {
+    const m = line.match(/^\s*(\S+)\s+(\d+)\s+(.+?)\s*$/);
+    if (!m || m[1] === '??' || m[1] === '-') continue;
+    const tty = '/dev/' + m[1].replace(/^\/dev\//, '');
+    seen.add(tty);
+    const comm = m[3].split('/').pop().replace(/^-/, '');
+    if (Number(m[2]) === selfPid) continue;
+    if (!SHELL_NAMES.has(comm)) busy.add(tty);
+  }
+  return new Set([...seen].filter(t => !busy.has(t)));
+}
+
+function bootTimeFromSysctl(text) {
+  const m = String(text).match(/sec\s*=\s*(\d+)/);
+  return m ? Number(m[1]) * 1000 : null;
+}
+
+function historyFileName(savedAtIso) {
+  return savedAtIso.replace(/[:]/g, '-').replace(/\.\d+Z$/, 'Z') + '.json';
+}
+
+function relativeTime(ms, nowMs) {
+  const s = Math.round((nowMs - ms) / 1000);
+  if (s < 90) return s + 's ago';
+  if (s < 5400) return Math.round(s / 60) + 'm ago';
+  if (s < 129600) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+}
+
+// ---------------------------------------------------------------------------
+// System access
+// ---------------------------------------------------------------------------
+
+const app = Application.currentApplication();
+app.includeStandardAdditions = true;
+
+function env(name) {
+  const v = $.NSProcessInfo.processInfo.environment.objectForKey(name);
+  return v.isNil() ? null : v.js;
+}
+
+function home() { return env('HOME'); }
+function expandHome(p) { return p && p.startsWith('~/') ? home() + p.slice(1) : p; }
+function claudeDir() { return expandHome(env('CLAUDE_CONFIG_DIR')) || home() + '/.claude'; }
+function stateDir() { return expandHome(env('CLAUDE_RESURRECT_STATE_DIR')) || home() + '/.local/state/claude-resurrect'; }
+function historyDir() { return stateDir() + '/history'; }
+function claudeCmd() { return env('CLAUDE_RESURRECT_CLAUDE_CMD') || 'claude'; }
+function selfPid() { return Number($.NSProcessInfo.processInfo.processIdentifier); }
+
+function sh(cmd, { allowFail = false } = {}) {
+  try {
+    return app.doShellScript('export LC_ALL=C LANG=C; ' + cmd, { alteringLineEndings: false });
+  } catch (e) {
+    if (allowFail) return '';
+    throw e;
+  }
+}
+
+const fm = $.NSFileManager.defaultManager;
+
+function fileExists(p) { return fm.fileExistsAtPath(p); }
+function dirExists(p) {
+  const isDir = Ref();
+  return fm.fileExistsAtPathIsDirectory(p, isDir) && isDir[0];
+}
+function listDir(p) {
+  const arr = fm.contentsOfDirectoryAtPathError(p, null);
+  return arr.isNil() ? [] : ObjC.deepUnwrap(arr);
+}
+function readText(p) {
+  const s = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
+  return s.isNil() ? null : s.js;
+}
+function readJson(p) {
+  const t = readText(p);
+  if (t == null) return null;
+  try { return JSON.parse(t); } catch (e) { return null; }
+}
+function mkdirp(p) { fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(p, true, $(), null); }
+function writeText(p, text) {
+  mkdirp(p.replace(/\/[^\/]+$/, ''));
+  const ok = $(text).writeToFileAtomicallyEncodingError(p, true, $.NSUTF8StringEncoding, null);
+  if (!ok) throw new Error('could not write ' + p);
+}
+function writeJson(p, obj) { writeText(p, JSON.stringify(obj, null, 2) + '\n'); }
+function removeFile(p) { fm.removeItemAtPathError(p, null); }
+
+function out(text) {
+  $.NSFileHandle.fileHandleWithStandardOutput.writeData($(text + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+}
+function err(text) {
+  $.NSFileHandle.fileHandleWithStandardError.writeData($(text + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
+}
+
+function readSessionFiles() {
+  const dir = claudeDir() + '/sessions';
+  return listDir(dir)
+    .filter(n => /^\d+\.json$/.test(n))
+    .map(n => ({ pid: Number(n.replace('.json', '')), data: readJson(dir + '/' + n) }))
+    .filter(f => f.data);
+}
+
+function readProcs(pids) {
+  if (!pids.length) return {};
+  const list = pids.join(',');
+  const procs = parsePsLines(sh(`ps -p ${list} -o pid=,pgid=,tpgid=,etime=,tty=,args=`, { allowFail: true }));
+  const envs = parseEnvLines(sh(`ps -E -p ${list} -o pid=,command=`, { allowFail: true }));
+  for (const pid of Object.keys(procs)) procs[pid].itermSessionId = envs[pid] || null;
+  return procs;
+}
+
+// Claude Code keeps a conversation at <config>/projects/<encoded cwd>/<id>.jsonl,
+// where the encoding swaps every non-alphanumeric character for '-'. A session
+// resumed from another directory lives under its original one, so fall back to
+// a search (slow with many projects, but only needed at restore time).
+function transcriptExists(entry) {
+  const root = claudeDir() + '/projects';
+  const id = String(entry.sessionId);
+  if (!/^[A-Za-z0-9-]+$/.test(id)) return false;
+  if (fileExists(root + '/' + String(entry.cwd).replace(/[^A-Za-z0-9]/g, '-') + '/' + id + '.jsonl')) return true;
+  const found = sh(`for f in ${shellQuote(root)}/*/${id}.jsonl; do [ -e "$f" ] && echo "$f" && break; done`, { allowFail: true });
+  return found.trim() !== '';
+}
+
+function iterm() { return Application(ITERM_BUNDLE_ID); }
+
+function itermRunning() {
+  try { return iterm().running(); } catch (e) { return false; }
+}
+
+// Returns {layout} or {error}. Never launches iTerm2.
+function readItermLayout() {
+  if (!itermRunning()) return { error: 'iTerm2 is not running' };
+  try {
+    const it = iterm();
+    // Bulk queries: one Apple Event per property instead of one per session.
+    const wids = it.windows.id();
+    const ids = it.windows.tabs.sessions.id();
+    const ttys = it.windows.tabs.sessions.tty();
+    const names = it.windows.tabs.sessions.name();
+    let profiles = null;
+    try { profiles = it.windows.tabs.sessions.profileName(); } catch (e) { /* older iTerm2 */ }
+    const windows = wids.map((wid, wi) => ({
+      id: wid,
+      tabs: ids[wi].map((tabIds, ti) => ({
+        sessions: tabIds.map((sid, si) => ({
+          id: sid, tty: ttys[wi][ti][si], name: names[wi][ti][si],
+          profile: profiles ? profiles[wi][ti][si] : null,
+        })),
+      })),
+    }));
+    return { layout: { windows } };
+  } catch (e) {
+    const msg = String(e);
+    if (/-1743|not allowed|Not authorized/i.test(msg)) {
+      return { error: 'macOS blocked access to iTerm2 (System Settings > Privacy & Security > Automation)' };
+    }
+    return { error: msg };
+  }
+}
+
+function bootMs() { return bootTimeFromSysctl(sh('sysctl -n kern.boottime', { allowFail: true })); }
+
+function loadHistory() {
+  const dir = historyDir();
+  return listDir(dir).filter(n => n.endsWith('.json')).sort()
+    .map(n => ({ name: n, snap: readJson(dir + '/' + n) }))
+    .filter(h => h.snap && Array.isArray(h.snap.entries));
+}
+
+function liveState() {
+  const files = readSessionFiles();
+  const procs = readProcs(files.map(f => f.pid));
+  const now = Date.now();
+  const boot = bootMs();
+  const sessionIds = new Set(liveSessionFiles(files, procs, now, boot).map(f => f.data.sessionId));
+  return { files, procs, now, boot, sessionIds };
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+function cmdSave(opts) {
+  const quiet = !!opts.quiet;
+  const mode = opts.auto ? 'auto' : 'manual';
+  const { files, procs, now, boot } = liveState();
+  const lay = readItermLayout();
+  if (lay.error && mode === 'auto' && /not running/.test(lay.error)) {
+    // Normal at login and while shutting down: keep the existing snapshots.
+    return 0;
+  }
+  const snap = buildSnapshot({ sessionFiles: files, procs, layout: lay.layout || null, nowMs: now, bootMs: boot });
+  if (lay.error) snap.layoutNote = lay.error;
+
+  const history = loadHistory();
+  const newest = history.length ? history[history.length - 1] : null;
+  const pendingPath = stateDir() + '/pending.json';
+  const pending = readJson(pendingPath);
+  const decision = decideSave({ newest: newest && newest.snap, pending, snap, mode, nowMs: now, bootMs: boot });
+
+  switch (decision.action) {
+    case 'skip-empty':
+      if (!quiet) out('No Claude Code sessions found in iTerm2 tabs; existing snapshots kept.');
+      if (pending) removeFile(pendingPath);
+      break;
+    case 'touch':
+      writeJson(historyDir() + '/' + newest.name, decision.snapshot);
+      if (pending) removeFile(pendingPath);
+      if (!quiet) out(`Saved: ${snap.entries.length} session(s), unchanged since ${relativeTime(Date.parse(decision.snapshot.savedAt), now)}.`);
+      break;
+    case 'commit': {
+      writeJson(historyDir() + '/' + historyFileName(decision.snapshot.savedAt), decision.snapshot);
+      if (pending) removeFile(pendingPath);
+      const all = loadHistory();
+      const doomed = historyToPrune(all.map(h => h.name), all.map(h => Date.parse(h.snap.savedAt)), bootMs(), HISTORY_LIMIT);
+      for (const n of doomed) removeFile(historyDir() + '/' + n);
+      if (!quiet) out(`Saved: ${snap.entries.length} session(s).`);
+      break;
+    }
+    case 'pending':
+      writeJson(pendingPath, decision.snapshot);
+      if (!quiet) out(`Change noticed (${snap.entries.length} session(s)); it is saved once it stays the same on the next check.`);
+      break;
+  }
+  if (!quiet) {
+    for (const e of snap.entries) out(`  ${describeEntry(e)}`);
+    if (lay.error) err(`Note: ${lay.error}. Tab layout was taken from process environment instead.`);
+  }
+  return 0;
+}
+
+function describeEntry(e) {
+  const label = e.name || e.title || e.sessionId.slice(0, 8);
+  const cwd = e.cwd.startsWith(home() + '/') ? '~' + e.cwd.slice(home().length) : e.cwd;
+  return `window ${e.window + 1}, tab ${e.tab + 1}${e.pane ? ', pane ' + (e.pane + 1) : ''}: ${label}  (${cwd})`;
+}
+
+function chooseSnapshot(opts, live) {
+  const history = loadHistory();
+  if (!history.length) return { history, error: 'No snapshots yet. Is the autosave agent installed? Run: claude-resurrect status' };
+  const index = opts.snapshot != null ? Number(opts.snapshot) : null;
+  if (index != null && !Number.isInteger(index)) return { history, error: '--snapshot expects a number from `claude-resurrect list`' };
+  const pick = selectSnapshot(history.map(h => h.snap), {
+    bootMs: live.boot, liveSessionIds: live.sessionIds,
+    latest: !!opts.latest, index,
+  });
+  if (!pick) return { history, error: `No snapshot #${opts.snapshot}. See: claude-resurrect list` };
+  return { history, pick, chosen: history[pick.index] };
+}
+
+function cmdRestore(opts) {
+  const dry = !!opts.dryRun;
+  const live = liveState();
+  const c = chooseSnapshot(opts, live);
+  if (c.error) { err(c.error); return 1; }
+  const snap = c.chosen.snap;
+  const now = Date.now();
+
+  const lay = readItermLayout();
+  if (lay.error && !dry) { err(`Cannot restore: ${lay.error}.`); return 1; }
+  const idleTtys = idleTtysFromPs(sh('ps -axo tty=,pid=,comm=', { allowFail: true }), selfPid());
+  const plan = planRestore(snap, { sessionIds: live.sessionIds, layout: lay.layout || null, idleTtys }, {
+    noReuse: !!opts.noReuse, claudeCmd: claudeCmd(), dirExists, transcriptExists,
+    callerGuid: sessionGuidFromEnv(env('ITERM_SESSION_ID')),
+  });
+
+  out(`Snapshot #${c.pick.index + 1} of ${c.history.length} (${c.pick.reason}), saved ${relativeTime(Date.parse(snap.savedAt), now)}, ` +
+      `last confirmed ${relativeTime(Date.parse(snap.lastSeenAt || snap.savedAt), now)}.`);
+  for (const s of plan.skipped) out(`  ${'skip'.padEnd(8)} ${describeEntry(s.entry)}: ${s.reason}`);
+  const verb = { reuse: 'same tab', tab: 'new tab', 'new-window': 'new window', 'group-tab': 'new tab' };
+  for (const a of plan.actions) {
+    out(`  ${(dry ? 'would' : 'resume').padEnd(8)} ${describeEntry(a.entry)} -> ${verb[a.kind]}${a.resume ? '' : ' (no saved conversation, starting fresh)'}`);
+    if (dry) out(`           $ ${a.command}`);
+  }
+  if (!plan.actions.length) { out('Nothing to restore.'); return 0; }
+  if (dry) { out('Dry run: nothing was changed.'); return 0; }
+
+  const failures = executePlan(plan);
+  const ok = plan.actions.length - failures.length;
+  out(`Restored ${ok} of ${plan.actions.length} session(s).`);
+  for (const f of failures) err(`  failed: ${describeEntry(f.action.entry)}: ${f.error}`);
+  return failures.length ? 1 : 0;
+}
+
+function findItermSession(it, guid) {
+  for (const w of it.windows()) for (const t of w.tabs()) for (const s of t.sessions()) {
+    if (s.id() === guid) return s;
+  }
+  return null;
+}
+
+function newTabIn(win, profile) {
+  if (profile) {
+    try { return win.createTab({ withProfile: profile }); } catch (e) { /* profile gone: use default */ }
+  }
+  return win.createTabWithDefaultProfile();
+}
+
+function newWindow(it, profile) {
+  if (profile) {
+    try { return it.createWindowWithProfile(profile); } catch (e) { /* profile gone: use default */ }
+  }
+  return it.createWindowWithDefaultProfile();
+}
+
+function executePlan(plan) {
+  const it = iterm();
+  const groupWindows = {};
+  const failures = [];
+  const pause = Number(env('CLAUDE_RESURRECT_DELAY') || '0.4');
+  for (const a of plan.actions) {
+    try {
+      let session;
+      if (a.kind === 'reuse') {
+        session = findItermSession(it, a.itermSessionId);
+        if (!session) throw new Error('tab disappeared');
+      } else if (a.kind === 'tab') {
+        session = newTabIn(it.windows.byId(a.windowId), a.entry.profile).currentSession();
+      } else if (a.kind === 'new-window') {
+        const w = newWindow(it, a.entry.profile);
+        groupWindows[a.group] = w.id();
+        session = w.currentSession();
+      } else {
+        const wid = groupWindows[a.group];
+        if (wid == null) throw new Error('its window could not be created');
+        session = newTabIn(it.windows.byId(wid), a.entry.profile).currentSession();
+      }
+      session.write({ text: a.command });
+    } catch (e) {
+      failures.push({ action: a, error: String(e) });
+    }
+    if (pause > 0) delay(pause);
+  }
+  return failures;
+}
+
+function cmdList(opts) {
+  const live = liveState();
+  const c = chooseSnapshot(opts, live);
+  if (c.error && !c.history.length) { out(c.error); return 0; }
+  if (c.error) { err(c.error); return 1; }
+  const now = Date.now();
+  const boot = live.boot;
+  out('Snapshots (oldest first):');
+  c.history.forEach((h, i) => {
+    const s = h.snap;
+    const mark = c.pick && c.pick.index === i ? '*' : ' ';
+    const preBoot = boot && Date.parse(s.savedAt) < boot ? '  (before this boot)' : '';
+    out(` ${mark} #${String(i + 1).padStart(2)}  ${s.savedAt}  ${relativeTime(Date.parse(s.savedAt), now).padEnd(8)} ${String(s.entries.length).padStart(2)} session(s)${preBoot}`);
+  });
+  if (c.pick) {
+    out(`\n* = what \`claude-resurrect\` restores now (${c.pick.reason}):`);
+    for (const e of c.chosen.snap.entries) out(`    ${describeEntry(e)}`);
+  }
+  return 0;
+}
+
+function agentPlistPath() { return home() + '/Library/LaunchAgents/' + AGENT_LABEL + '.plist'; }
+
+function selfPath() {
+  const p = env('CLAUDE_RESURRECT_SELF');
+  if (p) return p;
+  // osascript does not expose the script path; the installer sets it, and
+  // install-agent otherwise resolves the command on PATH.
+  const found = sh('command -v claude-resurrect', { allowFail: true }).trim();
+  return found || null;
+}
+
+function xmlEscape(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+function cmdInstallAgent(opts) {
+  const interval = Number(opts.interval || DEFAULT_INTERVAL);
+  if (!Number.isInteger(interval) || interval < 10) { err('--interval must be a whole number of seconds, at least 10'); return 1; }
+  const exe = selfPath();
+  if (!exe) { err('Cannot find claude-resurrect on PATH. Set CLAUDE_RESURRECT_SELF to its full path.'); return 1; }
+  mkdirp(stateDir());
+  const envVars = ['CLAUDE_CONFIG_DIR', 'CLAUDE_RESURRECT_STATE_DIR']
+    .filter(k => env(k))
+    .map(k => `      <key>${k}</key><string>${xmlEscape(env(k))}</string>`).join('\n');
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/osascript</string>
+    <string>-l</string>
+    <string>JavaScript</string>
+    <string>${xmlEscape(exe)}</string>
+    <string>save</string>
+    <string>--auto</string>
+    <string>--quiet</string>
+  </array>
+  <key>StartInterval</key><integer>${interval}</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardOutPath</key><string>${xmlEscape(stateDir())}/agent.log</string>
+  <key>StandardErrorPath</key><string>${xmlEscape(stateDir())}/agent.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+      <key>HOME</key><string>${xmlEscape(home())}</string>
+${envVars}
+  </dict>
+</dict>
+</plist>
+`;
+  const plistPath = agentPlistPath();
+  const uid = sh('id -u').trim();
+  sh(`launchctl bootout gui/${uid}/${AGENT_LABEL}`, { allowFail: true });
+  writeText(plistPath, plist);
+  // bootout returns before a running job is fully gone; bootstrap can then fail
+  // with "Input/output error" for a moment.
+  for (let attempt = 1; ; attempt++) {
+    try { sh(`launchctl bootstrap gui/${uid} ${shellQuote(plistPath)}`); break; } catch (e) {
+      if (attempt >= 10) throw e;
+      delay(0.5);
+    }
+  }
+  out(`Autosave agent installed: saves every ${interval}s (${plistPath}).`);
+  return 0;
+}
+
+function cmdUninstallAgent() {
+  const uid = sh('id -u').trim();
+  sh(`launchctl bootout gui/${uid}/${AGENT_LABEL}`, { allowFail: true });
+  if (fileExists(agentPlistPath())) removeFile(agentPlistPath());
+  out('Autosave agent removed. Snapshots are kept in ' + stateDir());
+  return 0;
+}
+
+function cmdStatus() {
+  const now = Date.now();
+  const uid = sh('id -u').trim();
+  const agent = sh(`launchctl print gui/${uid}/${AGENT_LABEL}`, { allowFail: true });
+  const lines = [];
+  lines.push(`claude-resurrect ${VERSION}`);
+  lines.push(`Autosave agent:  ${agent ? 'installed' : 'NOT installed (run: claude-resurrect install-agent)'}`);
+  const lay = readItermLayout();
+  lines.push(`iTerm2 access:   ${lay.error ? 'no: ' + lay.error : 'ok'}`);
+  const live = liveState();
+  const interactive = liveSessionFiles(live.files, live.procs, live.now, live.boot)
+    .filter(f => f.data.kind === undefined || f.data.kind === 'interactive').length;
+  lines.push(`Running now:     ${interactive} interactive Claude Code session(s)`);
+  const history = loadHistory();
+  if (history.length) {
+    const n = history[history.length - 1].snap;
+    lines.push(`Newest snapshot: ${n.entries.length} session(s), last confirmed ${relativeTime(Date.parse(n.lastSeenAt || n.savedAt), now)}`);
+  } else {
+    lines.push('Newest snapshot: none yet');
+  }
+  lines.push(`State folder:    ${stateDir()}`);
+  out(lines.join('\n'));
+  return 0;
+}
+
+const HELP = `claude-resurrect ${VERSION}: bring Claude Code sessions back into iTerm2 tabs after a reboot.
+
+Usage:
+  claude-resurrect                 Restore sessions from the right snapshot (same as \`restore\`)
+  claude-resurrect restore [opts]  Restore sessions
+      -n, --dry-run                Show what would happen; change nothing
+      --latest                     Use the newest snapshot instead of the pre-reboot one
+      -s, --snapshot N             Use snapshot #N from \`claude-resurrect list\`
+      --no-reuse                   Always open new tabs, never type into restored ones
+  claude-resurrect list            Show saved snapshots and which one would be restored
+  claude-resurrect save            Save the current tabs now
+  claude-resurrect status          Check the autosave agent, iTerm2 access and snapshots
+  claude-resurrect install-agent [--interval SECONDS]   Start autosaving (default ${DEFAULT_INTERVAL}s)
+  claude-resurrect uninstall-agent Stop autosaving (snapshots are kept)
+  claude-resurrect version
+
+How it works: a background agent records which iTerm2 tab runs which Claude Code
+session. Restoring types \`cd <dir> && claude --resume <id>\` into the matching tab
+(when iTerm2 brought it back and it sits at a shell prompt) or into a new tab.
+Sessions that are already running are skipped, so running it twice is safe.
+
+Environment: CLAUDE_CONFIG_DIR, CLAUDE_RESURRECT_STATE_DIR, CLAUDE_RESURRECT_CLAUDE_CMD.`;
+
+const COMMANDS = {
+  restore: { run: cmdRestore, spec: {
+    flags: { '--dry-run': 'dryRun', '-n': 'dryRun', '--latest': 'latest', '--no-reuse': 'noReuse' },
+    values: { '--snapshot': 'snapshot', '-s': 'snapshot' } } },
+  list: { run: cmdList, spec: { flags: { '--latest': 'latest' }, values: { '--snapshot': 'snapshot', '-s': 'snapshot' } } },
+  save: { run: cmdSave, spec: { flags: { '--auto': 'auto', '--quiet': 'quiet' } } },
+  status: { run: cmdStatus, spec: {} },
+  'install-agent': { run: cmdInstallAgent, spec: { values: { '--interval': 'interval' } } },
+  'uninstall-agent': { run: cmdUninstallAgent, spec: {} },
+  version: { run: () => { out(VERSION); return 0; }, spec: {} },
+  help: { run: () => { out(HELP); return 0; }, spec: {} },
+};
+
+function main(argv) {
+  if (argv.includes('-h') || argv.includes('--help')) { out(HELP); return 0; }
+  if (argv[0] === '--version' || argv[0] === '-v') { out(VERSION); return 0; }
+  const named = argv.length > 0 && !argv[0].startsWith('-');
+  const cmd = named ? argv[0] : 'restore';
+  const command = COMMANDS[cmd];
+  if (!command) { err(`claude-resurrect: unknown command: ${cmd}\nRun \`claude-resurrect help\` for usage.`); return 2; }
+  const parsed = parseArgs(named ? argv.slice(1) : argv, command.spec);
+  if (parsed.error) { err(`claude-resurrect: ${parsed.error}\nRun \`claude-resurrect help\` for usage.`); return 2; }
+  return command.run(parsed.opts);
+}
+
+// When loaded by tests/unit.js, CLAUDE_RESURRECT_LIB is set and nothing runs.
+function run(argv) {
+  if (env('CLAUDE_RESURRECT_LIB')) return;
+  let code;
+  try {
+    code = main(argv);
+  } catch (e) {
+    err('claude-resurrect: ' + e);
+    code = 1;
+  }
+  $.exit(code || 0);
+}

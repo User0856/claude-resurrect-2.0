@@ -1,0 +1,39 @@
+#!/usr/bin/perl
+# Stand-in for `claude` in integration tests. It behaves like Claude Code as far
+# as claude-resurrect can see: it writes <config>/sessions/<pid>.json, keeps a
+# transcript file, stays in the foreground, and logs how it was started.
+use strict;
+use warnings;
+use Cwd qw(getcwd);
+use File::Path qw(make_path);
+use Time::HiRes qw(time);
+
+my $config = $ENV{CLAUDE_CONFIG_DIR} or die "fake-claude: CLAUDE_CONFIG_DIR not set\n";
+my ($session, $resumed) = (undef, 0);
+for (my $i = 0; $i < @ARGV; $i++) {
+  if ($ARGV[$i] eq '--resume' || $ARGV[$i] eq '-r') { $session = $ARGV[++$i]; $resumed = 1; }
+  elsif ($ARGV[$i] eq '--session-id') { $session = $ARGV[++$i]; }
+}
+$session //= sprintf('fresh-%d-%d', $$, int(time()));
+my $cwd = getcwd();
+
+make_path("$config/sessions");
+(my $enc = $cwd) =~ s/[^A-Za-z0-9]/-/g;
+make_path("$config/projects/$enc");
+my $transcript = "$config/projects/$enc/$session.jsonl";
+unless ($resumed) { open(my $t, '>>', $transcript) or die; print $t "{}\n"; close $t; }
+
+sub esc { my $s = shift; $s =~ s/(["\\])/\\$1/g; return $s; }
+my $ms = int(time() * 1000);
+open(my $j, '>', "$config/sessions/$$.json.tmp") or die;
+printf $j '{"pid":%d,"sessionId":"%s","cwd":"%s","startedAt":%d,"kind":"interactive","name":"fake-%s","version":"fake"}',
+  $$, esc($session), esc($cwd), $ms, esc($session);
+close $j;
+rename("$config/sessions/$$.json.tmp", "$config/sessions/$$.json") or die;
+
+open(my $log, '>>', "$config/invocations.log") or die;
+printf $log "%d|%s|%s\n", $$, $cwd, join(' ', @ARGV);
+close $log;
+
+$SIG{TERM} = $SIG{HUP} = $SIG{INT} = sub { exit 0 };
+sleep 1 while 1;
