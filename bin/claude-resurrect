@@ -7,7 +7,7 @@
 // `claude --resume <id>`, in the directory it was started from.
 //
 // Written in JavaScript for Automation (JXA) so it needs nothing beyond macOS.
-// https://github.com/User0856/claude-resurrect  (MIT License)
+// https://github.com/User0856/claude-resurrect-2.0  (MIT License)
 
 ObjC.import('Foundation');
 ObjC.import('stdlib');

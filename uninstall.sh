@@ -1,6 +1,6 @@
 #!/bin/bash
 # Removes claude-resurrect and its autosave agent.
-#   curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect/main/uninstall.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/uninstall.sh | bash
 #   ./uninstall.sh            keep saved snapshots
 #   ./uninstall.sh --purge    also delete saved snapshots
 set -euo pipefail

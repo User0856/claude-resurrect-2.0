@@ -15,7 +15,7 @@
   <img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-sessions-d97757?style=for-the-badge">
 </p>
 <p align="center">
-  <a href="https://github.com/User0856/claude-resurrect/actions/workflows/test.yml"><img alt="Tests" src="https://github.com/User0856/claude-resurrect/actions/workflows/test.yml/badge.svg"></a>
+  <a href="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml"><img alt="Tests" src="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml/badge.svg"></a>
   <img alt="Version 2.0.0" src="https://img.shields.io/badge/version-2.0.0-6d28d9">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-zero-6d28d9">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6d28d9"></a>
@@ -56,7 +56,7 @@ tmux users have had [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurr
 Paste this into iTerm2:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/install.sh | bash
 ```
 
 The installer:
@@ -69,8 +69,8 @@ The installer:
 <summary>Prefer to read the script first, or install from a clone?</summary>
 
 ```sh
-git clone https://github.com/User0856/claude-resurrect.git
-cd claude-resurrect
+git clone https://github.com/User0856/claude-resurrect-2.0.git
+cd claude-resurrect-2.0
 less install.sh     # it's short
 ./install.sh
 ```
@@ -123,7 +123,7 @@ iTerm2 comes first because it's the one I use every day. The name and the design
 | <img alt="Warp" src="https://img.shields.io/badge/-Warp-3b3450?style=flat-square&logo=warp&logoColor=white"> | Warp | Exploring |
 | <img alt="Linux" src="https://img.shields.io/badge/-Linux-3b3450?style=flat-square&logo=linux&logoColor=white"> | Linux terminals | Exploring |
 
-Want your terminal sooner? [Open an issue](https://github.com/User0856/claude-resurrect/issues) or send a pull request. Finding sessions is already terminal-agnostic; a new terminal only needs "read the tab layout" and "open a tab and run a command".
+Want your terminal sooner? [Open an issue](https://github.com/User0856/claude-resurrect-2.0/issues) or send a pull request. Finding sessions is already terminal-agnostic; a new terminal only needs "read the tab layout" and "open a tab and run a command".
 
 ## What comes back, and what doesn't
 
@@ -212,13 +212,13 @@ Yes: `claude-resurrect list`, then `claude-resurrect --snapshot <number>`.
 ## Uninstall
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect/main/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/uninstall.sh | bash
 ```
 
 This removes the command and the agent and keeps your snapshots. To delete those too:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect/main/uninstall.sh | bash -s -- --purge
+curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/uninstall.sh | bash -s -- --purge
 ```
 
 ## Development

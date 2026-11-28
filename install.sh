@@ -1,7 +1,7 @@
 #!/bin/bash
 # Installs claude-resurrect and starts its autosave agent.
 #
-#   curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/install.sh | bash
 #
 # or, from a clone of the repository:  ./install.sh
 #
@@ -10,7 +10,7 @@
 #   CLAUDE_RESURRECT_INTERVAL=30         seconds between autosaves
 set -euo pipefail
 
-REPO="${CLAUDE_RESURRECT_REPO:-User0856/claude-resurrect}"
+REPO="${CLAUDE_RESURRECT_REPO:-User0856/claude-resurrect-2.0}"
 REF="${CLAUDE_RESURRECT_REF:-main}"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
