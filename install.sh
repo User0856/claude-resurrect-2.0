@@ -20,10 +20,7 @@ INTERVAL="${CLAUDE_RESURRECT_INTERVAL:-30}"
 say()  { printf '%s\n' "$*"; }
 die()  { printf 'claude-resurrect install: %s\n' "$*" >&2; exit 1; }
 
-[ "$(uname -s)" = "Darwin" ] || die "this tool is for macOS (iTerm2) only."
-if ! osascript -e 'id of application "iTerm2"' >/dev/null 2>&1; then
-  say "Warning: iTerm2 was not found. claude-resurrect only works with iTerm2."
-fi
+[ "$(uname -s)" = "Darwin" ] || die "this tool is for macOS only."
 
 mkdir -p "$BIN_DIR"
 SRC_DIR=""
@@ -59,5 +56,5 @@ case ":$PATH:" in
 esac
 
 say ""
-say "Done. After a reboot, open iTerm2 and run:  claude-resurrect"
+say "Done. After a reboot, open your terminal and run:  claude-resurrect"
 say "Preview first with:                           claude-resurrect --dry-run"

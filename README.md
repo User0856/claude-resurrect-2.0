@@ -6,17 +6,20 @@
 
 <p align="center">
   <b>Reboot your Mac without losing a single Claude Code session.</b><br>
-  One command brings every session back to its iTerm2 tab, in the right folder, with its whole conversation.
+  One command brings every session back to its tab, in the right folder, with its whole conversation.<br>
+  iTerm2, Terminal.app and tmux, plus a fallback for any other terminal.
 </p>
 
 <p align="center">
   <img alt="macOS" src="https://img.shields.io/badge/macOS-supported-a855f7?style=for-the-badge&logo=apple&logoColor=white">
   <img alt="iTerm2" src="https://img.shields.io/badge/iTerm2-supported-a855f7?style=for-the-badge&logo=iterm2&logoColor=white">
+  <img alt="Terminal.app" src="https://img.shields.io/badge/Terminal.app-supported-a855f7?style=for-the-badge&logo=apple&logoColor=white">
+  <img alt="tmux" src="https://img.shields.io/badge/tmux-supported-a855f7?style=for-the-badge&logo=tmux&logoColor=white">
   <img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-sessions-d97757?style=for-the-badge">
 </p>
 <p align="center">
   <a href="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml"><img alt="Tests" src="https://github.com/User0856/claude-resurrect-2.0/actions/workflows/test.yml/badge.svg"></a>
-  <img alt="Version 2.0.0" src="https://img.shields.io/badge/version-2.0.0-6d28d9">
+  <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-6d28d9">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-zero-6d28d9">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6d28d9"></a>
 </p>
@@ -43,7 +46,8 @@ tmux users have had [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurr
   <img src="assets/demo.svg" alt="Terminal output: claude-resurrect resumes four Claude Code sessions in their original iTerm2 tabs and skips one that is already running" width="100%">
 </p>
 
-- **Same tabs.** When iTerm2 restores your tabs after a reboot, each Claude session comes back in *its* tab. Otherwise they open in new tabs, in the same order and windows.
+- **Same tabs.** When your terminal restores its tabs after a reboot, each Claude session comes back in *its* tab. Otherwise they open in new tabs, in the same order and windows.
+- **iTerm2, Terminal.app and tmux.** tmux sessions are rebuilt with the same windows and split panes. Sessions from Warp, Ghostty, VS Code and other terminals are saved too and come back in iTerm2 or Terminal.app.
 - **Full context.** It runs `claude --resume <session-id>`, so every conversation continues where it stopped.
 - **Tab names too.** A session you named (`claude --name "api refactor"`) keeps its name.
 - **Safe to repeat.** Sessions that are already running are skipped. Running it twice never duplicates anything.
@@ -53,7 +57,7 @@ tmux users have had [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurr
 
 ## Install
 
-Paste this into iTerm2:
+Paste this into your terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/install.sh | bash
@@ -63,7 +67,7 @@ The installer:
 
 1. puts the `claude-resurrect` command in `~/.local/bin`,
 2. starts the autosave agent (a macOS LaunchAgent; it also starts at every login),
-3. saves your open tabs right away, so you're covered from the first minute.
+3. saves your open sessions right away, so you're covered from the first minute.
 
 <details>
 <summary>Prefer to read the script first, or install from a clone?</summary>
@@ -80,7 +84,7 @@ Options: `CLAUDE_RESURRECT_INTERVAL=60 ./install.sh` saves every minute instead 
 
 ## After a reboot
 
-Open iTerm2, open any tab, and run:
+Open your terminal and run:
 
 ```sh
 claude-resurrect
@@ -101,29 +105,36 @@ claude-resurrect --dry-run
 | `claude-resurrect list` | Show saved snapshots and which one would be restored |
 | `claude-resurrect --snapshot 3` | Restore snapshot #3 from `list` |
 | `claude-resurrect --latest` | Restore the newest snapshot, whatever the default rule would pick |
+| `claude-resurrect --match api` | Restore only sessions whose name, folder or tmux session contains "api" |
+| `claude-resurrect --into tmux` | Open every session in one app (`iterm`, `terminal` or `tmux`), whatever it ran in |
 | `claude-resurrect --no-reuse` | Always open new tabs instead of reusing restored ones |
 | `claude-resurrect save` | Save the current layout right now |
-| `claude-resurrect status` | Check the agent, iTerm2 access and the newest snapshot |
+| `claude-resurrect status` | Check the agent, each terminal and the newest snapshot |
 | `claude-resurrect install-agent --interval 60` | Change how often it saves |
 | `claude-resurrect uninstall-agent` | Stop autosaving (snapshots are kept) |
 | `claude-resurrect help` | Help |
 
 ## Supported terminals
 
-iTerm2 comes first because it's the one I use every day. The name and the design leave room for more.
-
 | | Terminal | Status |
 |---|---|---|
-| <img alt="iTerm2" src="https://img.shields.io/badge/-iTerm2-a855f7?style=flat-square&logo=iterm2&logoColor=white"> | iTerm2 on macOS | **Supported** |
-| <img alt="Terminal.app" src="https://img.shields.io/badge/-Terminal.app-3b3450?style=flat-square&logo=apple&logoColor=white"> | macOS Terminal | Planned |
-| <img alt="tmux" src="https://img.shields.io/badge/-tmux-3b3450?style=flat-square&logo=tmux&logoColor=white"> | tmux (inside any terminal, macOS and Linux) | Planned |
-| <img alt="WezTerm" src="https://img.shields.io/badge/-WezTerm-3b3450?style=flat-square&logo=wezterm&logoColor=white"> | WezTerm | Planned |
-| <img alt="kitty" src="https://img.shields.io/badge/-kitty-3b3450?style=flat-square&logo=kitty&logoColor=white"> | kitty | Planned |
-| <img alt="Ghostty" src="https://img.shields.io/badge/-Ghostty-3b3450?style=flat-square&logo=ghostty&logoColor=white"> | Ghostty | Exploring |
-| <img alt="Warp" src="https://img.shields.io/badge/-Warp-3b3450?style=flat-square&logo=warp&logoColor=white"> | Warp | Exploring |
+| <img alt="iTerm2" src="https://img.shields.io/badge/-iTerm2-a855f7?style=flat-square&logo=iterm2&logoColor=white"> | iTerm2 | **Supported**: same tab, same pane, same profile |
+| <img alt="Terminal.app" src="https://img.shields.io/badge/-Terminal.app-a855f7?style=flat-square&logo=apple&logoColor=white"> | macOS Terminal | **Supported**: same tab |
+| <img alt="tmux" src="https://img.shields.io/badge/-tmux-a855f7?style=flat-square&logo=tmux&logoColor=white"> | tmux, inside any terminal | **Supported**: same pane, or the tmux session rebuilt |
+| <img alt="Others" src="https://img.shields.io/badge/-Warp%20·%20Ghostty%20·%20VS%20Code%20·%20more-6d28d9?style=flat-square"> | Warp, Ghostty, VS Code, Cursor, kitty, WezTerm, Alacritty, ... | **Saved**, reopened in iTerm2 or Terminal.app |
+| <img alt="WezTerm" src="https://img.shields.io/badge/-WezTerm%20·%20kitty-3b3450?style=flat-square"> | WezTerm and kitty in their own tabs | Planned |
 | <img alt="Linux" src="https://img.shields.io/badge/-Linux-3b3450?style=flat-square&logo=linux&logoColor=white"> | Linux terminals | Exploring |
 
-Want your terminal sooner? [Open an issue](https://github.com/User0856/claude-resurrect-2.0/issues) or send a pull request. Finding sessions is already terminal-agnostic; a new terminal only needs "read the tab layout" and "open a tab and run a command".
+### How each one comes back
+
+- **iTerm2** brings back its tabs after a reboot (Settings > General > Startup). Each session is typed into its own tab, found by iTerm2's session ID, with the same profile.
+- **Terminal.app** reopens its windows after a restart, each tab in its last folder. Each session goes back into the idle tab in its folder. Missing ones open in new windows. To get new *tabs* instead, allow your terminal app under System Settings > Privacy & Security > Accessibility, because Terminal only opens tabs through its Cmd-T shortcut.
+- **tmux** remembers the tmux session, window and pane. If the tmux server is still running (or [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect) brought it back), sessions go into their own panes. After a reboot the tmux sessions are rebuilt in the background with the same windows and splits, and `claude-resurrect` prints the `tmux attach` command. Named servers (`tmux -L work`) work too.
+- **Any other terminal** can't be scripted from outside, so its sessions are reopened in new tabs of iTerm2 or Terminal.app: the one you run `claude-resurrect` from, otherwise iTerm2 if it's installed. Pick one for good with `export CLAUDE_RESURRECT_TERMINAL=terminal` (or `iterm`).
+
+A terminal that isn't running yet is started first, so the tabs it reopens on its own get reused.
+
+Want native support for your terminal? [Open an issue](https://github.com/User0856/claude-resurrect-2.0/issues) or send a pull request. A new terminal only needs "read the tab layout" and "open a tab and run a command".
 
 ## What comes back, and what doesn't
 
@@ -139,24 +150,24 @@ These launch flags are carried over: `--model`, `--permission-mode`, `--dangerou
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#2c1450', 'primaryTextColor': '#f3e8ff', 'primaryBorderColor': '#a855f7', 'lineColor': '#a855f7', 'edgeLabelBackground': '#1a0f2e', 'fontFamily': 'ui-monospace, Menlo, monospace'}}}%%
 flowchart LR
     A["Claude Code writes<br/>~/.claude/sessions/PID.json"] --> B["Autosave agent<br/>every 30 s"]
-    I["iTerm2 tab layout"] --> B
+    I["iTerm2 · Terminal · tmux<br/>tab and pane layout"] --> B
     B --> S[("Snapshots<br/>~/.local/state/claude-resurrect")]
     S -->|after a reboot| R["claude-resurrect"]
     R --> T["cd FOLDER && claude --resume ID<br/>typed into each tab"]
 ```
 
 1. **Find the sessions.** Every running Claude Code session has a small file in `~/.claude/sessions/` with its session ID, folder and start time. Files left behind by dead processes are ignored, including ones whose process ID was reused after a reboot.
-2. **Match them to tabs.** Each session's process is matched to its iTerm2 tab by its terminal device. A Claude started inside tmux or an editor terminal is not mistaken for the iTerm2 tab it was launched from.
+2. **Match them to tabs.** Each session's process is matched to its iTerm2 tab, Terminal tab or tmux pane by its terminal device. A Claude inside tmux is saved as tmux, not as the iTerm2 tab the tmux client runs in. A session in any other terminal is saved with that app's name.
 3. **Save carefully.** A changed layout is only saved after it has been seen on two checks in a row, so a half-closed state caught during shutdown never replaces a good snapshot. An empty layout is never saved. The last 50 changes are kept.
-4. **Pick the right snapshot.** After a reboot it restores the last snapshot from *before* the reboot. If instead sessions died during the current boot (iTerm2 crashed or was quit), it restores the newest one.
-5. **Restore.** If iTerm2 brought a tab back and it sits at a shell prompt, the command is typed there. Otherwise it opens new tabs, grouped into windows the way they were, with the same iTerm2 profile.
+4. **Pick the right snapshot.** After a reboot it restores the last snapshot from *before* the reboot. If instead sessions died during the current boot (a terminal crashed or was quit), it restores the newest one.
+5. **Restore.** If the terminal brought a tab back and it sits at a shell prompt, the command is typed there. Otherwise it opens new tabs (or tmux windows and panes), grouped the way they were.
 
 ## FAQ
 
 <details>
 <summary><b>How do I restore all my Claude Code sessions after restarting my Mac?</b></summary>
 
-Install once (see [Install](#install)). After any reboot, open iTerm2 and run `claude-resurrect`. Each session resumes with `claude --resume <id>` in its own tab and folder.
+Install once (see [Install](#install)). After any reboot, open your terminal and run `claude-resurrect`. Each session resumes with `claude --resume <id>` in its own tab and folder.
 </details>
 
 <details>
@@ -166,9 +177,21 @@ No. The agent saves every 30 seconds, and a new session is saved after two check
 </details>
 
 <details>
-<summary><b>What if iTerm2 doesn't reopen my tabs after a reboot?</b></summary>
+<summary><b>What if my terminal doesn't reopen my tabs after a reboot?</b></summary>
 
-Then it opens new tabs, grouped into windows as before. To have iTerm2 bring tabs back itself, enable it under iTerm2 > Settings > General > Startup.
+Then it opens new tabs, grouped into windows as before. To have iTerm2 bring tabs back itself, enable it under iTerm2 > Settings > General > Startup. Terminal.app does it when "Close windows when quitting an application" is off (System Settings > Desktop & Dock).
+</details>
+
+<details>
+<summary><b>I use tmux. Do I still need tmux-resurrect?</b></summary>
+
+No. Claude Resurrect rebuilds the tmux sessions that held Claude sessions, with the same windows and splits, and resumes each Claude in its pane. If you also use tmux-resurrect, run `claude-resurrect` after it has restored your sessions, and the Claude sessions go into the restored panes.
+</details>
+
+<details>
+<summary><b>I use Warp, Ghostty or the VS Code terminal. Does it work?</b></summary>
+
+Your sessions are saved, but those apps can't be scripted from outside, so they come back in new tabs of iTerm2 or Terminal.app. `claude-resurrect status` shows which one.
 </details>
 
 <details>
@@ -180,13 +203,13 @@ Yes. Each session is identified by its own session ID, not by folder.
 <details>
 <summary><b>Does it send anything anywhere?</b></summary>
 
-No. It reads local files and process information, talks to iTerm2 through macOS scripting, and writes snapshots to `~/.local/state/claude-resurrect`. No network access at all.
+No. It reads local files and process information, talks to iTerm2 and Terminal through macOS scripting and to tmux through its command line, and writes snapshots to `~/.local/state/claude-resurrect`. No network access at all.
 </details>
 
 <details>
 <summary><b>Does it work with split panes?</b></summary>
 
-Sessions in split panes are saved, and restored into their own pane if iTerm2 kept it. Otherwise each comes back as its own tab.
+Sessions in split panes are saved. In iTerm2 they go back into their own pane if iTerm2 kept it, otherwise each comes back as its own tab. tmux splits are rebuilt as splits.
 </details>
 
 <details>
@@ -198,7 +221,9 @@ Yes: `claude-resurrect list`, then `claude-resurrect --snapshot <number>`.
 ## Troubleshooting
 
 - **`claude-resurrect: command not found`**: `~/.local/bin` is not on your `PATH`. Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new tab.
-- **macOS asks whether `osascript` may control iTerm2**: allow it. That's how the tool reads your tab layout and opens tabs. If you denied it, change it under System Settings > Privacy & Security > Automation. Restoring needs this permission; saving falls back to a less exact tab order without it.
+- **macOS asks whether `osascript` may control iTerm2 or Terminal**: allow it. That's how the tool reads your tab layout and opens tabs. If you denied it, change it under System Settings > Privacy & Security > Automation. Restoring needs this permission; without it, saving falls back to a less exact tab order (iTerm2) or saves the sessions as "another terminal" (Terminal).
+- **Terminal.app sessions open in windows instead of tabs**: Terminal opens tabs only through Cmd-T, which needs Accessibility permission for the app you run `claude-resurrect` from (System Settings > Privacy & Security > Accessibility).
+- **tmux is not found**: it's looked up in Homebrew, MacPorts and Nix locations. Set `CLAUDE_RESURRECT_TMUX=/path/to/tmux` otherwise.
 - **Something looks off**: `claude-resurrect status` checks everything; the agent's log is `~/.local/state/claude-resurrect/agent.log`.
 - **A session reopens without its conversation**: Claude Code had not saved a conversation for it yet (no message sent), so it starts fresh in the same folder.
 
@@ -218,7 +243,7 @@ curl -fsSL https://raw.githubusercontent.com/User0856/claude-resurrect-2.0/main/
 
 ```sh
 tests/run.sh                  # unit tests and shell syntax
-tests/run.sh --integration    # also: iTerm2 end-to-end with a stand-in Claude (opens a window)
+tests/run.sh --integration    # also: iTerm2, Terminal.app and tmux end-to-end with a stand-in Claude (opens windows)
 tests/e2e-real-claude.sh      # separately: 5 real Claude Code sessions (uses a little Haiku usage)
 python3 assets/src/make_art.py  # regenerate the artwork
 ```
@@ -229,4 +254,4 @@ The whole tool is one file, [`bin/claude-resurrect`](bin/claude-resurrect). See 
 
 [MIT](LICENSE).
 
-<sub>Claude Resurrect is a community project, not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic. iTerm2 is a project by George Nachman.</sub>
+<sub>Claude Resurrect is a community project, not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic. iTerm2 is a project by George Nachman. tmux is a project by Nicholas Marriott.</sub>

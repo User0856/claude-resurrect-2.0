@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0 (2026-11-28)
+
+More terminals on macOS.
+
+- **Terminal.app**: sessions are saved per window and tab. After a restart, Terminal reopens its tabs in their last folders, and each session is typed back into the idle tab in its folder. Missing ones open in new windows (or new tabs, if your terminal app has Accessibility permission).
+- **tmux**: sessions are saved with their tmux session, window and pane, on any tmux server (default socket, `-L` and `-S`). Live panes are reused. After a reboot the tmux sessions are recreated in the background with the same windows and split panes, and `claude-resurrect` prints the `tmux attach` command. A Claude inside tmux inside iTerm2 is saved as tmux.
+- **Any other terminal** (Warp, Ghostty, VS Code, Cursor, kitty, WezTerm, Alacritty, ...): sessions are saved too, labeled with the app they ran in, and reopened in iTerm2 or Terminal.app (the one you run `claude-resurrect` from, or `CLAUDE_RESURRECT_TERMINAL=iterm|terminal`).
+- `--into iterm|terminal|tmux` opens every session in one app, whatever it ran in.
+- `--match TEXT` restores only the sessions whose name, folder or tmux session contains TEXT.
+- If a terminal the restore needs is not running, it is started first, and the tabs it reopens itself are reused.
+- `status` reports each terminal separately.
+- Snapshots from 2.0.0 keep working.
+
 ## 2.0.0 (2026-11-28)
 
 First public release. ("2.0" is a nod to the earlier tools named claude-resurrect; there was no 1.x.)

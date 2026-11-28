@@ -9,7 +9,8 @@ function loadLib(path) {
   const names = ['shellQuote', 'parseEtime', 'filterArgs', 'sessionGuidFromEnv', 'positionFromEnv',
     'isSameProcess', 'buildSnapshot', 'snapshotSignature', 'decideSave', 'selectSnapshot', 'historyToPrune',
     'buildCommand', 'planRestore', 'parsePsLines', 'parseEnvLines', 'idleTtysFromPs', 'bootTimeFromSysctl',
-    'historyFileName', 'parseArgs'];
+    'historyFileName', 'parseArgs', 'termOf', 'normalizeTarget', 'appLabelFromEnv', 'restoreTarget', 'pickFallback',
+    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd'];
   // eslint-disable-next-line no-eval
   return eval(src + '\n;({' + names.join(',') + '})');
 }
@@ -103,10 +104,11 @@ function run(argv) {
   };
   const snap = L.buildSnapshot({ sessionFiles: files, procs, layout, nowMs: NOW });
 
-  test('buildSnapshot keeps only live interactive iTerm sessions', () =>
-    eq(snap.entries.map(e => e.sessionId), ['S-A', 'S-B', 'S-C']));
+  test('buildSnapshot keeps live interactive sessions; iTerm2 first, unknown terminals last', () =>
+    eq(snap.entries.map(e => [e.sessionId, e.terminal]),
+      [['S-A', 'iterm'], ['S-B', 'iterm'], ['S-C', 'iterm'], ['S-TERMINAL', 'other']]));
   test('buildSnapshot orders windows by id and numbers tabs densely', () =>
-    eq(snap.entries.map(e => [e.window, e.tab]), [[0, 0], [0, 1], [1, 0]]));
+    eq(snap.entries.map(e => [e.window, e.tab]), [[0, 0], [0, 1], [1, 0], [0, 0]]));
   test('buildSnapshot records cwd, profile, iTerm GUID and filtered args', () => {
     const a = snap.entries[0];
     eq([a.cwd, a.profile, a.itermSessionId, a.args, a.title], ['/w/a', 'Solarized Dark', 'G-A', ['--model', 'opus'], 'a (claude)']);
@@ -132,11 +134,12 @@ function run(argv) {
       },
       layout: null, nowMs: NOW,
     });
-    eq(s.entries.map(e => [e.sessionId, e.window, e.tab, e.itermSessionId]), [['S-2', 0, 0, 'G2'], ['S-1', 0, 1, 'G1']]);
+    eq(s.entries.map(e => [e.sessionId, e.terminal, e.window, e.tab, e.itermSessionId || null]),
+      [['S-2', 'iterm', 0, 0, 'G2'], ['S-1', 'iterm', 0, 1, 'G1'], ['S-3', 'other', 0, 0, null]]);
     eq(s.layoutSource, 'environment');
   });
 
-  test('buildSnapshot ignores a claude with an inherited ITERM_SESSION_ID on a non-iTerm tty (tmux)', () => {
+  test('buildSnapshot does not put a claude with an inherited ITERM_SESSION_ID on a non-iTerm tty into that tab', () => {
     const s = L.buildSnapshot({
       sessionFiles: [file(50, 'S-REAL', '/w/a'), file(51, 'S-TMUX', '/w/t')],
       procs: {
@@ -145,7 +148,7 @@ function run(argv) {
       },
       layout, nowMs: NOW,
     });
-    eq(s.entries.map(e => e.sessionId), ['S-REAL']);
+    eq(s.entries.map(e => [e.sessionId, e.terminal]), [['S-REAL', 'iterm'], ['S-TMUX', 'other']]);
   });
 
   test('buildSnapshot finds a session by GUID when tty is unknown', () => {
@@ -273,9 +276,10 @@ function run(argv) {
       ['S-A', 'reuse', 'G-A'],
       ['S-B', 'tab', 1],          // its tab is busy, so a new tab in the same live window
       ['S-NEW', 'tab', 1],
-      ['S-C', 'new-window', 1],
-      ['S-D', 'group-tab', 1],
+      ['S-C', 'new-window', 'iterm|iterm|1'],
+      ['S-D', 'group-tab', 'iterm|iterm|1'],
     ]);
+    ok(p.actions.every(a => a.target === 'iterm'), 'all into iTerm2');
     eq(p.actions.find(a => a.entry.sessionId === 'S-NEW').command, 'cd -- /w/S-NEW && claude');
     eq(p.actions.find(a => a.entry.sessionId === 'S-A').command, 'cd -- /w/S-A && claude --resume S-A');
   });
@@ -309,6 +313,136 @@ function run(argv) {
     eq(p.actions.length, 0);
   });
 
+  // ---- several terminals ----
+  const layouts = {
+    iterm: { windows: [{ id: 5, tabs: [{ sessions: [{ id: 'G-I', tty: '/dev/ttys001', name: 'i', profile: 'P' }] }] }] },
+    terminal: { windows: [
+      { id: 77, tabs: [{ tty: '/dev/ttys010' }, { tty: '/dev/ttys011' }] },
+      { id: 40, tabs: [{ tty: '/dev/ttys012' }] },
+    ] },
+    tmux: { panes: [
+      { socket: '/tmp/tmux-501/default', session: 'work', windowIndex: 1, windowName: 'api', paneIndex: 0, paneId: '%3', tty: '/dev/ttys020' },
+      { socket: '/tmp/tmux-501/default', session: 'work', windowIndex: 1, windowName: 'api', paneIndex: 1, paneId: '%4', tty: '/dev/ttys021' },
+      { socket: '/tmp/tmux-501/default', session: 'work', windowIndex: 3, windowName: 'web', paneIndex: 0, paneId: '%7', tty: '/dev/ttys022' },
+    ] },
+  };
+  const multi = L.buildSnapshot({
+    sessionFiles: [file(60, 'S-I', '/w/i'), file(61, 'S-T1', '/w/t1'), file(62, 'S-T2', '/w/t2'), file(63, 'S-X1', '/w/x1'),
+      file(64, 'S-X2', '/w/x2'), file(65, 'S-X3', '/w/x3'), file(66, 'S-WARP', '/w/warp'), file(67, 'S-INNER', '/w/in')],
+    procs: {
+      60: proc(60, 'ttys001', 'claude'),
+      61: proc(61, 'ttys011', 'claude --model opus'),
+      62: proc(62, 'ttys012', 'claude'),
+      63: proc(63, 'ttys020', 'claude', { itermSessionId: 'w0t0p0:G-I' }), // tmux inside iTerm2
+      64: proc(64, 'ttys021', 'claude'),
+      65: proc(65, 'ttys022', 'claude'),
+      66: proc(66, 'ttys030', 'claude', { env: { TERM_PROGRAM: 'WarpTerminal' } }),
+      67: proc(67, 'ttys031', 'claude', { env: { TERM_PROGRAM: 'vscode', __CFBundleIdentifier: 'com.todesktop.230313mzl4w4u92' } }),
+    },
+    layouts, nowMs: NOW,
+  });
+  const byId = id => multi.entries.find(e => e.sessionId === id);
+  test('multi: every session is classified by the tty it runs on', () =>
+    eq(multi.entries.map(e => [e.sessionId, e.terminal]), [['S-I', 'iterm'], ['S-T2', 'terminal'], ['S-T1', 'terminal'],
+      ['S-X1', 'tmux'], ['S-X2', 'tmux'], ['S-X3', 'tmux'], ['S-WARP', 'other'], ['S-INNER', 'other']]));
+  test('multi: Terminal windows are ordered by id and numbered per terminal', () =>
+    eq([byId('S-T2').window, byId('S-T2').tab, byId('S-T1').window, byId('S-T1').tab], [0, 0, 1, 0]));
+  test('multi: tmux keeps session, window and pane', () => {
+    eq(byId('S-X2').tmux, { socket: '/tmp/tmux-501/default', session: 'work', windowIndex: 1, windowName: 'api', paneIndex: 1 });
+    eq([byId('S-X1').tab, byId('S-X2').tab, byId('S-X3').tab, byId('S-X2').pane], [0, 0, 1, 1]);
+  });
+  test('multi: a claude in tmux inside iTerm2 belongs to tmux, not the iTerm2 tab', () => eq(byId('S-X1').itermSessionId, undefined));
+  test('multi: other terminals are named', () => eq([byId('S-WARP').app, byId('S-INNER').app], ['Warp', 'Cursor']));
+  test('multi: flags kept for Terminal sessions', () => eq(byId('S-T1').args, ['--model', 'opus']));
+  test('signature: 2.0 snapshots (no terminal field) match new iTerm2 entries', () => {
+    const old = { entries: [{ window: 0, tab: 0, pane: 0, sessionId: 'S', cwd: '/w', args: [] }] };
+    const neu = { entries: [{ terminal: 'iterm', window: 0, tab: 0, pane: 0, sessionId: 'S', cwd: '/w', args: [] }] };
+    eq(L.snapshotSignature(old), L.snapshotSignature(neu));
+  });
+
+  test('appLabelFromEnv', () => eq([
+    L.appLabelFromEnv({ TERM_PROGRAM: 'ghostty' }), L.appLabelFromEnv({ KITTY_WINDOW_ID: '1' }),
+    L.appLabelFromEnv({ __CFBundleIdentifier: 'com.mitchellh.ghostty' }), L.appLabelFromEnv({ TERM_PROGRAM: 'Odd' }),
+    L.appLabelFromEnv({})], ['Ghostty', 'kitty', 'Ghostty', 'Odd', null]));
+  test('normalizeTarget', () => eq(['iTerm2', 'Terminal.app', 'tmux', 'kitty', null].map(L.normalizeTarget), ['iterm', 'terminal', 'tmux', null, null]));
+  test('pickFallback: override, then caller terminal, then iTerm2 if installed', () => eq([
+    L.pickFallback({ override: 'terminal', callerTermProgram: 'iTerm.app', itermInstalled: true }),
+    L.pickFallback({ override: 'tmux', callerTermProgram: 'Apple_Terminal', itermInstalled: true }),
+    L.pickFallback({ callerTermProgram: 'WarpTerminal', itermInstalled: true }),
+    L.pickFallback({ callerTermProgram: 'WarpTerminal', itermInstalled: false }),
+  ], ['terminal', 'terminal', 'iterm', 'terminal']));
+  test('entryMatches name, folder, tmux session; case-insensitive', () => eq([
+    L.entryMatches({ name: 'API refactor', cwd: '/w' }, 'api'), L.entryMatches({ cwd: '/w/shop' }, 'SHOP'),
+    L.entryMatches({ cwd: '/w', tmux: { session: 'work' } }, 'work'), L.entryMatches({ cwd: '/w', sessionId: 'x' }, 'nope'),
+  ], [true, true, true, false]));
+
+  // ---- planRestore across terminals ----
+  const mliveLayouts = {
+    iterm: { windows: [{ id: 5, tabs: [{ sessions: [{ id: 'G-I', tty: '/dev/ttys001' }] }] }] },
+    terminal: { windows: [{ id: 90, tabs: [{ tty: '/dev/ttys040' }, { tty: '/dev/ttys041' }] }] },
+    tmux: { panes: [{ socket: '/tmp/tmux-501/default', session: 'work', windowIndex: 1, paneIndex: 0, paneId: '%1', tty: '/dev/ttys050' }] },
+  };
+  const mlive = { sessionIds: new Set(), layouts: mliveLayouts,
+    idleTtys: new Set(['/dev/ttys001', '/dev/ttys040', '/dev/ttys041', '/dev/ttys050']),
+    cwdOfTty: { '/dev/ttys040': '/w/elsewhere', '/dev/ttys041': '/w/t2' } };
+  const mopts = Object.assign({ fallback: 'terminal' }, base);
+  const mp = L.planRestore(multi, mlive, mopts);
+  const act = id => mp.actions.find(a => a.entry.sessionId === id);
+  test('plan: iTerm2 entry reuses its idle tab', () => eq([act('S-I').target, act('S-I').kind], ['iterm', 'reuse']));
+  test('plan: Terminal entry reuses the idle tab in its folder', () => eq([act('S-T2').kind, act('S-T2').tty], ['reuse', '/dev/ttys041']));
+  test('plan: Terminal entry without a matching tab opens a window', () => eq([act('S-T1').target, act('S-T1').kind], ['terminal', 'new-window']));
+  test('plan: tmux pane reused, sibling pane split, new window in the live session', () => eq(
+    ['S-X1', 'S-X2', 'S-X3'].map(id => act(id).kind), ['reuse', 'tmux-split', 'tmux-window']));
+  test('plan: the sibling pane splits next to the reused pane', () => eq(act('S-X2').splitFrom, '%1'));
+  test('plan: other terminals go to the fallback, grouped in one window', () => eq(
+    ['S-WARP', 'S-INNER'].map(id => [act(id).target, act(id).kind]), [['terminal', 'new-window'], ['terminal', 'group-tab']]));
+  test('plan: tmux session is recreated when the server has none', () => {
+    const p = L.planRestore(multi, Object.assign({}, mlive, { layouts: { iterm: null, terminal: null, tmux: null } }), mopts);
+    const k = id => p.actions.find(a => a.entry.sessionId === id);
+    eq(['S-X1', 'S-X2', 'S-X3'].map(id => k(id).kind), ['tmux-session', 'tmux-split', 'tmux-window']);
+    eq([k('S-X1').session, k('S-X1').socket], ['work', '/tmp/tmux-501/default']);
+  });
+  test('plan --into tmux: everything into tmux sessions named after the source', () => {
+    const p = L.planRestore(multi, mlive, Object.assign({ into: 'tmux' }, mopts));
+    ok(p.actions.every(a => a.target === 'tmux'), 'all tmux');
+    const k = id => p.actions.find(a => a.entry.sessionId === id);
+    eq([k('S-I').session, k('S-I').kind, k('S-T2').session, k('S-WARP').session, k('S-INNER').kind],
+      ['claude-iterm-1', 'tmux-session', 'claude-terminal-1', 'claude-other-1', 'tmux-window']);
+    eq(k('S-X1').kind, 'reuse'); // still its own pane
+  });
+  test('plan --into iterm: no Terminal reuse, a new iTerm2 window per saved window', () => {
+    const p = L.planRestore(multi, mlive, Object.assign({ into: 'iterm' }, mopts));
+    const k = id => p.actions.find(a => a.entry.sessionId === id);
+    eq([k('S-T2').target, k('S-T2').kind, k('S-T1').kind, k('S-X1').kind], ['iterm', 'new-window', 'new-window', 'new-window']);
+  });
+  test('plan --match filters', () => {
+    const p = L.planRestore(multi, mlive, Object.assign({ match: 'x' }, mopts));
+    eq(p.actions.map(a => a.entry.sessionId), ['S-X1', 'S-X2', 'S-X3']);
+    eq(p.skipped.filter(s => s.reason === 'does not match --match').length, 5);
+  });
+  test('plan: caller Terminal tab goes last', () => {
+    const p = L.planRestore(multi, mlive, Object.assign({ callerTty: '/dev/ttys041' }, mopts));
+    eq(p.actions[p.actions.length - 1].entry.sessionId, 'S-T2');
+  });
+  test('plan: old 2.0 entries are iTerm2 entries', () => {
+    const p = L.planRestore({ entries: [entry(0, 0, 'S-A', 'G-A')] },
+      { sessionIds: new Set(), layout: liveLayout, idleTtys: new Set(['/dev/ttys000']) }, base);
+    eq([p.actions[0].target, p.actions[0].kind], ['iterm', 'reuse']);
+  });
+
+  // ---- tmux and lsof helpers ----
+  test('parseTmuxPanes', () => eq(L.parseTmuxPanes('/dev/ttys004\twork\t1\tapi\t0\t%3\nbad line\n', '/s'),
+    [{ socket: '/s', tty: '/dev/ttys004', session: 'work', windowIndex: 1, windowName: 'api', paneIndex: 0, paneId: '%3' }]));
+  test('tmuxSocketArgs', () => eq([
+    L.tmuxSocketArgs('/tmp/tmux-501/default', '501', '/tmp'), L.tmuxSocketArgs('/private/tmp/tmux-501/work', '501', '/tmp'),
+    L.tmuxSocketArgs('/Users/a/.tmux.sock', '501', '/tmp'), L.tmuxSocketArgs(null, '501', '/tmp'),
+  ], [[], ['-L', 'work'], ['-S', '/Users/a/.tmux.sock'], []]));
+  test('tmuxSessionFor', () => eq([L.tmuxSessionFor({ terminal: 'tmux', tmux: { session: 'w' }, window: 0 }),
+    L.tmuxSessionFor({ window: 1 })], ['w', 'claude-iterm-2']));
+  test('shellPidsByTty keeps the newest shell', () => eq(L.shellPidsByTty(
+    'ttys040 100 login\nttys040 101 -zsh\nttys040 150 bash\nttys041 200 /usr/local/bin/claude\n?? 1 launchd\n'), { '/dev/ttys040': 150 }));
+  test('parseLsofCwd', () => eq(L.parseLsofCwd('p101\nfcwd\nn/w/my dir\np150\nfcwd\nn/w/b\n'), { 101: '/w/my dir', 150: '/w/b' }));
+
   // ---- parseArgs ----
   const spec = { flags: { '--dry-run': 'dryRun', '-n': 'dryRun', '--latest': 'latest' }, values: { '--snapshot': 'snapshot', '-s': 'snapshot' } };
   test('parseArgs flags and values', () =>
@@ -328,7 +462,11 @@ function run(argv) {
   });
   test('parsePsLines handles args-free lines', () => eq(Object.keys(L.parsePsLines('12 12 0 00:01 ??\n')), ['12']));
   test('parseEnvLines', () =>
-    eq(L.parseEnvLines('6060 claude TERM=x ITERM_SESSION_ID=w0t1p0:9F1C2A7E-3B4D HOME=/u\n 22 zsh PATH=/bin\n'), { 6060: 'w0t1p0:9F1C2A7E-3B4D' }));
+    eq(L.parseEnvLines('6060 claude TERM=x ITERM_SESSION_ID=w0t1p0:9F1C2A7E-3B4D HOME=/u\n 22 zsh PATH=/bin\n'),
+      { 6060: { ITERM_SESSION_ID: 'w0t1p0:9F1C2A7E-3B4D' } }));
+  test('parseEnvLines several names; the environment (last match) wins over arguments', () =>
+    eq(L.parseEnvLines('7 claude TMUX=fake TERM_PROGRAM=WarpTerminal TMUX=/tmp/tmux-501/default,99,0\n', ['TMUX', 'TERM_PROGRAM', 'X']),
+      { 7: { TMUX: '/tmp/tmux-501/default,99,0', TERM_PROGRAM: 'WarpTerminal' } }));
   test('idleTtysFromPs', () => {
     const idle = L.idleTtysFromPs([
       'ttys000 100 -zsh', 'ttys000 101 /usr/local/bin/claude',

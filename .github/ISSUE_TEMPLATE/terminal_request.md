@@ -1,6 +1,6 @@
 ---
 name: Support for another terminal
-about: Ask for (or offer to build) support for a terminal other than iTerm2
+about: Ask for (or offer to build) support for a terminal that is not supported yet
 labels: terminal-support
 ---
 
