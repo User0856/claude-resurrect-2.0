@@ -1,6 +1,6 @@
 #!/usr/bin/osascript -l JavaScript
 // Claude Resurrect: bring Claude Code sessions back into their terminal tabs
-// after a reboot. Supports iTerm2, Terminal.app, Ghostty, tmux and GNU screen on macOS; sessions
+// after a reboot. Supports iTerm2, Terminal.app, Ghostty, WezTerm, tmux and GNU screen on macOS; sessions
 // from any other terminal are reopened in iTerm2 or Terminal.app.
 //
 // A background job records which tab or pane runs which Claude Code session.
@@ -31,6 +31,7 @@ const RESTORE_TARGETS = ['iterm', 'terminal', 'tmux', 'screen', 'wezterm', 'kitt
 // app's name, and reopened in that app when it can open tabs from outside.
 const APP_TARGETS = { WezTerm: 'wezterm', kitty: 'kitty', Ghostty: 'ghostty' };
 const GHOSTTY_BUNDLE_ID = 'com.mitchellh.ghostty';
+const WEZTERM_BUNDLE_ID = 'com.github.wez.wezterm';
 const TARGET_ALIASES = { iterm: 'iterm', iterm2: 'iterm', 'iterm.app': 'iterm', terminal: 'terminal',
   'terminal.app': 'terminal', apple_terminal: 'terminal', tmux: 'tmux', screen: 'screen', wezterm: 'wezterm',
   kitty: 'kitty', ghostty: 'ghostty' };
@@ -676,6 +677,26 @@ function tmuxSocketArgs(socket, uid, tmpDir) {
   return ['-S', socket];
 }
 
+// Parses `wezterm cli list --format json` into windows > tabs > panes.
+function parseWeztermList(text) {
+  let list;
+  try { list = JSON.parse(text); } catch (e) { return null; }
+  if (!Array.isArray(list)) return null;
+  const windows = [];
+  const byWin = {};
+  for (const p of list) {
+    let w = byWin[p.window_id];
+    if (!w) { w = byWin[p.window_id] = { id: p.window_id, tabs: [], byTab: {} }; windows.push(w); }
+    let t = w.byTab[p.tab_id];
+    if (!t) { t = w.byTab[p.tab_id] = { id: p.tab_id, panes: [] }; w.tabs.push(t); }
+    const cwd = typeof p.cwd === 'string' && p.cwd.startsWith('file://')
+      ? decodeURIComponent(p.cwd.replace(/^file:\/\/[^\/]*/, '')) : (p.cwd || null);
+    t.panes.push({ id: p.pane_id, tty: p.tty_name || null, cwd });
+  }
+  windows.forEach(w => delete w.byTab);
+  return { windows };
+}
+
 // Parses `screen -ls`: the session names ("<pid>.<name>" lines).
 function parseScreenLs(text) {
   const names = [];
@@ -861,7 +882,7 @@ function appRunning(bundleId) {
 function appInstalled(bundleId) {
   try { return !$.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(bundleId).isNil(); } catch (e) { return false; }
 }
-const BUNDLE_OF = { iterm: ITERM_BUNDLE_ID, terminal: TERMINAL_BUNDLE_ID, ghostty: GHOSTTY_BUNDLE_ID };
+const BUNDLE_OF = { iterm: ITERM_BUNDLE_ID, terminal: TERMINAL_BUNDLE_ID, ghostty: GHOSTTY_BUNDLE_ID, wezterm: WEZTERM_BUNDLE_ID };
 
 function automationError(e, label) {
   const msg = String(e);
@@ -934,6 +955,30 @@ function readGhosttyLayout() {
     if (/doesn.t understand|-1708|Can.t get object/i.test(String(e))) return { error: 'this Ghostty has no scripting support (1.3 or newer needed)' };
     return { error: automationError(e, 'Ghostty') };
   }
+}
+
+let weztermBinCache;
+function weztermBin() {
+  if (weztermBinCache === undefined) {
+    weztermBinCache = [env('CLAUDE_RESURRECT_WEZTERM'), '/Applications/WezTerm.app/Contents/MacOS/wezterm',
+      home() + '/Applications/WezTerm.app/Contents/MacOS/wezterm', '/opt/homebrew/bin/wezterm', '/usr/local/bin/wezterm']
+      .find(p => p && fileExists(p)) || null;
+  }
+  return weztermBinCache;
+}
+
+// `wezterm cli` talks to the running WezTerm app; --no-auto-start keeps it
+// from starting a hidden mux server when the app is not running.
+function wezterm(args, opts) {
+  if (!weztermBin()) throw new Error('wezterm not found (set CLAUDE_RESURRECT_WEZTERM to its path)');
+  return runTool([weztermBin(), 'cli', '--no-auto-start'].concat(args), opts);
+}
+
+function readWeztermLayout() {
+  if (!appRunning(WEZTERM_BUNDLE_ID)) return { error: 'WezTerm is not running' };
+  if (!weztermBin()) return { error: 'wezterm command not found' };
+  const layout = parseWeztermList(wezterm(['list', '--format', 'json'], { allowFail: true }) || '');
+  return layout ? { layout } : { error: 'wezterm cli did not answer' };
 }
 
 // ---- tmux ------------------------------------------------------------------
@@ -1039,6 +1084,7 @@ function readLayouts(procs, { only } = {}) {
     iterm: want('iterm') ? readItermLayout() : { error: 'not needed' },
     terminal: want('terminal') ? readTerminalLayout() : { error: 'not needed' },
     ghostty: want('ghostty') ? readGhosttyLayout() : { error: 'not needed' },
+    wezterm: want('wezterm') ? readWeztermLayout() : { error: 'not needed' },
     tmux: want('tmux') ? readTmuxLayout(procs) : { error: 'not needed' },
     screen: want('screen') && only ? readScreenLayout() : { error: 'not needed' },
   };
@@ -1189,6 +1235,7 @@ function nativeApps() {
   if (nativeAppsCache) return nativeAppsCache;
   nativeAppsCache = new Set();
   if (versionAtLeast(appVersion(GHOSTTY_BUNDLE_ID) || '0', '1.3')) nativeAppsCache.add('ghostty');
+  if (weztermBin()) nativeAppsCache.add('wezterm');
   return nativeAppsCache;
 }
 
@@ -1209,7 +1256,8 @@ function launchAndSettle(target) {
   while (Date.now() < deadline && stable < 4) {
     delay(0.5);
     let n = -1;
-    try { n = a.windows.length; } catch (e) { /* still starting */ }
+    if (target === 'wezterm') n = readWeztermLayout().layout ? 1 : -1;
+    else try { n = a.windows.length; } catch (e) { /* still starting */ }
     stable = n >= 0 && n === last ? stable + 1 : 0;
     last = n;
   }
@@ -1423,6 +1471,28 @@ function runGhostty(a, state) {
   g.newTab({ in: win, withConfiguration: config });
 }
 
+// ---- restore: WezTerm ------------------------------------------------------
+
+function weztermSend(paneId, command) {
+  wezterm(['send-text', '--pane-id', String(paneId), '--no-paste', command + '\n']);
+}
+
+function runWezterm(a, state) {
+  if (a.kind === 'reuse') { weztermSend(a.paneId, a.command); return; }
+  let pane;
+  if (a.kind === 'new-window') {
+    pane = wezterm(['spawn', '--new-window', '--cwd', a.entry.cwd]).trim();
+    const layout = parseWeztermList(wezterm(['list', '--format', 'json']));
+    const w = layout && layout.windows.find(x => x.tabs.some(t => t.panes.some(p => String(p.id) === pane)));
+    state.groupWindows[a.group] = w ? w.id : null;
+  } else {
+    const wid = a.kind === 'tab' ? a.windowId : state.groupWindows[a.group];
+    if (wid == null) throw new Error('its window could not be created');
+    pane = wezterm(['spawn', '--window-id', String(wid), '--cwd', a.entry.cwd]).trim();
+  }
+  weztermSend(pane, a.command);
+}
+
 // ---- restore: tmux ---------------------------------------------------------
 
 function tmuxSend(socket, paneId, command) {
@@ -1468,7 +1538,8 @@ function executePlan(plan) {
     terminalNoTabs: false };
   const failures = [];
   const pause = Number(env('CLAUDE_RESURRECT_DELAY') || '0.4');
-  const run = { iterm: runIterm, terminal: runTerminal, ghostty: runGhostty, tmux: runTmux, screen: runScreen };
+  const run = { iterm: runIterm, terminal: runTerminal, ghostty: runGhostty, wezterm: runWezterm, tmux: runTmux,
+    screen: runScreen };
   for (const a of plan.actions) {
     try {
       run[a.target](a, state);
@@ -1826,6 +1897,7 @@ function cmdStatus() {
   lines.push(`iTerm2:          ${appLine('iterm', ITERM_BUNDLE_ID)}`);
   lines.push(`Terminal:        ${appLine('terminal', TERMINAL_BUNDLE_ID)}`);
   lines.push(`Ghostty:         ${appLine('ghostty', GHOSTTY_BUNDLE_ID)}`);
+  lines.push(`WezTerm:         ${appLine('wezterm', WEZTERM_BUNDLE_ID)}`);
   lines.push(`tmux:            ${!tmuxBin() ? 'not installed' : errors.tmux ? errors.tmux : `ok, ${count('tmux')} Claude session(s)`}`);
   lines.push(`screen:          ${!screenBin() ? 'not installed' : `ok, ${count('screen')} Claude session(s)`}`);
   const others = snap.entries.filter(e => termOf(e) === 'other');
@@ -1854,7 +1926,8 @@ Usage:
       -s, --snapshot N             Use snapshot #N from \`claude-resurrect list\`
       -m, --match TEXT             Only sessions whose name, folder or tmux session contains TEXT
       -x, --exclude TEXT           Leave out sessions whose name, folder or tmux session contains TEXT
-      --into APP                   Open every session in APP: iterm, terminal, ghostty, tmux or screen
+      --into APP                   Open every session in APP: iterm, terminal, ghostty, wezterm,
+                                   tmux or screen
       --no-reuse                   Always open new tabs, never type into restored ones
   claude-resurrect list [--json]   Show saved snapshots and which one would be restored
   claude-resurrect save            Save the current tabs now
@@ -1868,7 +1941,8 @@ Usage:
   claude-resurrect completion SHELL  Print tab completion for zsh, bash or fish
   claude-resurrect version
 
-Terminals: iTerm2, Terminal.app, Ghostty, tmux and screen sessions come back where they were.
+Terminals: iTerm2, Terminal.app, Ghostty, WezTerm, tmux and screen sessions come back
+where they were.
 Sessions from other terminals (Warp, VS Code, ...) are reopened in
 iTerm2 or Terminal.app (set CLAUDE_RESURRECT_TERMINAL=iterm or terminal).
 
@@ -1879,7 +1953,7 @@ or into a new tab. Sessions that are already running are skipped, so running it
 twice is safe.
 
 Environment: CLAUDE_CONFIG_DIR, CLAUDE_RESURRECT_STATE_DIR, CLAUDE_RESURRECT_CLAUDE_CMD,
-CLAUDE_RESURRECT_TERMINAL, CLAUDE_RESURRECT_TMUX.`;
+CLAUDE_RESURRECT_TERMINAL, CLAUDE_RESURRECT_TMUX, CLAUDE_RESURRECT_SCREEN, CLAUDE_RESURRECT_WEZTERM.`;
 
 const COMMANDS = {
   restore: { run: cmdRestore, spec: {

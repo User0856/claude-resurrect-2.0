@@ -10,7 +10,7 @@ function loadLib(path) {
     'isSameProcess', 'buildSnapshot', 'snapshotSignature', 'decideSave', 'selectSnapshot', 'historyToPrune',
     'buildCommand', 'planRestore', 'parsePsLines', 'parseEnvLines', 'idleTtysFromPs', 'bootTimeFromSysctl',
     'historyFileName', 'parseArgs', 'termOf', 'normalizeTarget', 'appLabelFromEnv', 'restoreTarget', 'pickFallback',
-    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript', 'parseScreenLs', 'shellWrap', 'versionAtLeast', 'panesOf'];
+    'entryMatches', 'tmuxSessionFor', 'parseTmuxPanes', 'tmuxSocketArgs', 'shellPidsByTty', 'parseLsofCwd', 'hookSnippet', 'withoutHook', 'sessionsToRemind', 'completionScript', 'parseScreenLs', 'shellWrap', 'versionAtLeast', 'panesOf', 'parseWeztermList'];
   // eslint-disable-next-line no-eval
   return eval(src + '\n;({' + names.join(',') + '})');
 }
@@ -487,6 +487,33 @@ function run(argv) {
   test('versionAtLeast', () => eq([L.versionAtLeast('1.4.0', '1.3'), L.versionAtLeast('1.2.9', '1.3'), L.versionAtLeast('1.10', '1.3'), L.versionAtLeast('0', '1.3')],
     [true, false, true, false]));
   test('panesOf: Terminal tabs have one tty', () => eq(L.panesOf({ tty: '/dev/x' }), [{ tty: '/dev/x' }]));
+
+  // ---- WezTerm ----
+  test('parseWeztermList groups panes into windows and tabs, decodes cwd', () => {
+    const l = L.parseWeztermList(JSON.stringify([
+      { window_id: 1, tab_id: 1, pane_id: 1, tty_name: '/dev/ttys005', cwd: 'file:///w/my%20dir' },
+      { window_id: 1, tab_id: 2, pane_id: 2, tty_name: '/dev/ttys007', cwd: 'file://host.local/w/b' },
+      { window_id: 1, tab_id: 2, pane_id: 3, tty_name: '/dev/ttys008', cwd: '' },
+      { window_id: 0, tab_id: 0, pane_id: 0, tty_name: '/dev/ttys006', cwd: 'file:///Users/a' },
+    ]));
+    eq(l, { windows: [
+      { id: 1, tabs: [{ id: 1, panes: [{ id: 1, tty: '/dev/ttys005', cwd: '/w/my dir' }] },
+        { id: 2, panes: [{ id: 2, tty: '/dev/ttys007', cwd: '/w/b' }, { id: 3, tty: '/dev/ttys008', cwd: null }] }] },
+      { id: 0, tabs: [{ id: 0, panes: [{ id: 0, tty: '/dev/ttys006', cwd: '/Users/a' }] }] }] });
+    eq(L.parseWeztermList('not json'), null);
+  });
+  test('wezterm: sessions classified, windows sorted by numeric id, reuse by folder', () => {
+    const wl = L.parseWeztermList(JSON.stringify([
+      { window_id: 3, tab_id: 5, pane_id: 9, tty_name: '/dev/ttys090', cwd: 'file:///w/z' },
+      { window_id: 1, tab_id: 1, pane_id: 1, tty_name: '/dev/ttys091', cwd: 'file:///w/y' },
+    ]));
+    const sn = L.buildSnapshot({ sessionFiles: [file(95, 'S-Z', '/w/z'), file(96, 'S-Y', '/w/y')],
+      procs: { 95: proc(95, 'ttys090', 'claude'), 96: proc(96, 'ttys091', 'claude') }, layouts: { wezterm: wl }, nowMs: NOW });
+    eq(sn.entries.map(e => [e.sessionId, e.terminal, e.window]), [['S-Y', 'wezterm', 0], ['S-Z', 'wezterm', 1]]);
+    const p = L.planRestore(sn, { sessionIds: new Set(), idleTtys: new Set(['/dev/ttys099']),
+      layouts: { wezterm: L.parseWeztermList(JSON.stringify([{ window_id: 7, tab_id: 1, pane_id: 4, tty_name: '/dev/ttys099', cwd: 'file:///w/z' }])) } }, base);
+    eq(p.actions.map(a => [a.entry.sessionId, a.kind, a.paneId || null]), [['S-Z', 'reuse', 4], ['S-Y', 'new-window', null]]);
+  });
 
   // ---- GNU screen ----
   const scr = L.buildSnapshot({

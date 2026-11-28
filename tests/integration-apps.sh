@@ -105,6 +105,53 @@ if [ -d /Applications/Ghostty.app ]; then
   eval "$close_new_ghostty" >/dev/null
 fi
 
+# ---------------------------------------------------------------------------
+WZ=/Applications/WezTerm.app/Contents/MacOS/wezterm
+if [ -x "$WZ" ]; then
+  echo "WezTerm"
+  wz() { "$WZ" cli --no-auto-start "$@"; }
+  wz_panes() { wz list --format json | grep -oE '"pane_id": ?[0-9]+' | grep -oE '[0-9]+$' | sort -n | tr '\n' ' '; }
+  WZ_WAS_RUNNING=0; running WezTerm && WZ_WAS_RUNNING=1
+  [ "$WZ_WAS_RUNNING" = 1 ] || { open -g -a WezTerm; wait_for 20 'wz list >/dev/null 2>&1'; }
+  WZ_BEFORE=" $(wz_panes)"
+  kill_new_wezterm='for p in $(wz_panes); do case "$WZ_BEFORE" in *" $p "*) ;; *) wz kill-pane --pane-id "$p";; esac; done'
+  CLEANUP+=("$kill_new_wezterm")
+  [ "$WZ_WAS_RUNNING" = 1 ] || CLEANUP+=("osascript -e 'quit app id \"com.github.wez.wezterm\"'")
+  W1="$(mkdir_p "$T/wz/one dir")"; W2="$(mkdir_p "$T/wz/two")"
+
+  echo "1. a window with two tabs"
+  P1="$(wz spawn --new-window --cwd "$W1")"
+  WIN="$(wz list --format json | tr -d ' \n' | grep -o "{\"window_id\":[0-9]*,\"tab_id\":[0-9]*,\"pane_id\":$P1," | grep -o 'window_id":[0-9]*' | cut -d: -f2)"
+  P2="$(wz spawn --window-id "$WIN" --cwd "$W2")"
+  wz send-text --pane-id "$P1" --no-paste "$(start "$W1" wz-1)
+"
+  wz send-text --pane-id "$P2" --no-paste "$(start "$W2" wz-2)
+"
+  check "two fake sessions started" 'wait_for 20 "[ \"\$(count_live)\" = 2 ]"'
+  WT1="$(tty_of_session wz-1)"; WT2="$(tty_of_session wz-2)"
+
+  echo "2. save"
+  OUT="$("$BIN" save)"; echo "$OUT" | sed 's/^/     | /'
+  check "saved as WezTerm tabs" 'grep -q "WezTerm window 1, tab 1: fake-wz-1" <<<"$OUT" && grep -q "WezTerm window 1, tab 2: fake-wz-2" <<<"$OUT"'
+
+  echo "3. kill, restore into the same tabs"
+  kill_fakes; sleep 1
+  OUT="$("$BIN")"; echo "$OUT" | sed 's/^/     | /'
+  check "both reuse their tab" '[ "$(grep -c "same tab" <<<"$OUT")" = 2 ]'
+  check "both came back" 'wait_for 20 "[ \"\$(count_live)\" = 2 ]"'
+  check "each runs on its original tty" '[ "$(tty_of_session wz-1)|$(tty_of_session wz-2)" = "$WT1|$WT2" ]'
+
+  echo "4. close the window, restore into a new one"
+  kill_fakes
+  eval "$kill_new_wezterm"
+  OUT="$("$BIN" --latest)"; echo "$OUT" | sed 's/^/     | /'
+  check "new window, then a tab" 'grep -q "fake-wz-1.*-> new window" <<<"$OUT" && grep -q "fake-wz-2.*-> new tab" <<<"$OUT"'
+  check "both came back" 'wait_for 20 "[ \"\$(count_live)\" = 2 ]"'
+  check "resumed in their folders (path with a space)" 'grep -qF "|$W1|--resume wz-1" "$CLAUDE_CONFIG_DIR/invocations.log"'
+  reset_state
+  eval "$kill_new_wezterm"
+fi
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
